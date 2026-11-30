@@ -1275,58 +1275,25 @@ def test_assume_invalid_inputs_never_reach_builder():
 
 
 # --------------------------------------------------------------------------
-# static binding consistency (no build required)
+# Builder integration
 # --------------------------------------------------------------------------
 
 
-def test_every_python_builder_call_has_an_implementation():
-    implementations = set()
-    for path in (_TLA_DIR / "_npuir_builder.py", _TLA_DIR / "_npuir_simd.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.FunctionDef):
-                implementations.add(node.name)
-            if isinstance(node, ast.Assign):
-                implementations.update(target.id for target in node.targets if isinstance(target, ast.Name))
+def test_every_python_builder_call_is_available():
+    pytest.importorskip("bishengir.tla.ops")
+    from triton._C.libtriton import ir
+    from triton.language.extra.tla.builder import setup_unified_builder
+    from utils.tla_test_utils import make_context
 
-    # Scalar expressions still use the generic Triton builder.
-    base_cpp = (_TLA_DIR.parents[3] / "python" / "src" / "ir.cc").read_text()
-    implementations.update(re.findall(r'\.def\(\s*"(create_[a-z0-9_]+)"', base_cpp))
+    context = make_context()
+    builder = ir.builder(context)
+    setup_unified_builder(builder, context, "")
     used = set()
     for path in _TLA_DIR.glob("*.py"):
         used.update(re.findall(r"builder\.(create_[a-z0-9_]+)\(", path.read_text()))
     assert used
-    assert used <= implementations, f"missing builder methods: {sorted(used - implementations)}"
-
-
-def test_simd_op_selection_and_merge():
-    ir = pytest.importorskip("bishengir.ir")
-    from bishengir.dialects import func
-
-    builder = _source_package()("tla_src._npuir_simd").SimdBuilder()
-    # Exercise the NPU-IR constructors with actual SSA values. Device tests
-    # exercise the same constructors through the Triton AST and JIT.
-    builder._emit = lambda build, *args, **kwargs: build(builder, *args, **kwargs)
-    with ir.Context(), ir.Location.unknown():
-        module = ir.Module.create()
-        v64f32 = ir.Type.parse("vector<64xf32>")
-        p64 = ir.Type.parse("vector<64xi1>")
-        with ir.InsertionPoint(module.body):
-            fn = func.FuncOp("simd", ([v64f32, v64f32, p64, ir.F32Type.get()], []))
-        block = fn.add_entry_block()
-        lhs, rhs, mask, scalar = block.arguments
-        with ir.InsertionPoint(block):
-            exact = builder.create_simd_binary("divfhp", lhs, rhs, mask)
-            regular = builder.create_simd_binary("div", lhs, rhs, mask)
-            dup = builder.create_simd_vdup(scalar, "f32", 64, mask)
-            merged = builder.create_simd_vdup(scalar, "f32", 64, mask, mode="merging")
-            func.ReturnOp([])
-        assert exact.owner.name == "ave.hir.vdivfhp"
-        assert regular.owner.name == "ave.hir.vdiv"
-        assert dup.owner.name == "ave.hir.broadcast"
-        assert merged.owner.name == "ave.hir.vsel"
-        zero = merged.owner.operands[2]
-        assert zero.owner.name == "ave.hir.scalar_broadcast"
-        assert ir.FloatAttr(zero.owner.operands[0].owner.attributes["value"]).value == 0.0
+    missing = {name for name in used if not hasattr(builder, name)}
+    assert not missing, f"missing builder methods: {sorted(missing)}"
 
 
 def test_public_names_are_defined_and_documented():

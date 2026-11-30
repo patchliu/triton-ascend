@@ -35,13 +35,6 @@ __all__ = [
     "sub_block_id", "MODE", "PIPE"
 ]
 
-# Hardware ID bounds. The C++ builder further narrows the INTRA upper bound
-# to 15 when the enclosing core is Vector.
-MAX_EVENT_ID = 7
-MAX_BLOCK_FLAG_ID = 15
-MAX_INTRA_FLAG_ID = 31
-MAX_BUFFER_ID = 31
-
 
 class MODE(enum.Enum):
     """Compile-time mode for :func:`block_set_flag` and :func:`block_wait_flag`.
@@ -95,17 +88,7 @@ def _pipe(pipe):
     return pipe.value
 
 
-def _integer(value, name, max_value):
-    """Check a compile-time integer lies in the hardware range [0, max_value]."""
-    value = _unwrap_if_constexpr(value)
-    if type(value) is not int:
-        raise TypeError(f"{name} must be a compile-time integer")
-    if not 0 <= value <= max_value:
-        raise ValueError(f"{name} must be in [0, {max_value}], got {value}")
-    return value
-
-
-def _id(value, name, max_value, semantic):
+def _id(value, name, semantic):
     """Preserve static IDs; normalize runtime scalar integer IDs to i64.
 
     Runtime values must obey the same hardware bounds as constants. No
@@ -116,7 +99,7 @@ def _id(value, name, max_value, semantic):
         if value.type.is_block() or not value.dtype.is_int() or value.dtype.is_bool():
             raise TypeError(f"{name} must be an integer scalar (not bool)")
         return semantic.cast(value, int64).handle
-    return _integer(value, name, max_value)
+    return value
 
 
 def _mode(mode):
@@ -127,24 +110,29 @@ def _mode(mode):
     return mode.value
 
 
+def _core(semantic):
+    context = getattr(semantic.builder, "_tla_context", None)
+    return "CUBE" if getattr(context, "core_mode", None) == "cube" else "VECTOR"
+
+
 @builtin
 def barrier(pipe, _semantic=None):
     """Wait for all preceding instructions on a pipeline."""
-    _semantic.builder.create_tla_barrier(_pipe(pipe))
+    _semantic.builder.create_tla_barrier(_pipe(pipe), core=_core(_semantic))
 
 
 @builtin
 def set_flag(pipe1, pipe2, event_id, _semantic=None):
     """Signal completion from producer ``pipe1`` to consumer ``pipe2``."""
-    _semantic.builder.create_tla_set_flag(_pipe(pipe1), _pipe(pipe2), _id(event_id, "event_id", MAX_EVENT_ID,
-                                                                          _semantic))
+    _semantic.builder.create_tla_set_flag(_pipe(pipe1), _pipe(pipe2), _id(event_id, "event_id", _semantic),
+                                          core=_core(_semantic))
 
 
 @builtin
 def wait_flag(pipe1, pipe2, event_id, _semantic=None):
     """Consume the event sent from producer ``pipe1`` to consumer ``pipe2``."""
-    _semantic.builder.create_tla_wait_flag(_pipe(pipe1), _pipe(pipe2), _id(event_id, "event_id", MAX_EVENT_ID,
-                                                                           _semantic))
+    _semantic.builder.create_tla_wait_flag(_pipe(pipe1), _pipe(pipe2), _id(event_id, "event_id", _semantic),
+                                           core=_core(_semantic))
 
 
 @builtin
@@ -190,8 +178,8 @@ def block_set_flag(mode, pipe, flagid, _semantic=None):
         no partner access at ``flagid + 16`` is added automatically.
     """
     mode = _mode(mode)
-    max_flag_id = MAX_INTRA_FLAG_ID if mode == MODE.INTRA.value else MAX_BLOCK_FLAG_ID
-    _semantic.builder.create_tla_block_set_flag(mode, _pipe(pipe), _id(flagid, "flagid", max_flag_id, _semantic))
+    _semantic.builder.create_tla_block_set_flag(mode, _pipe(pipe), _id(flagid, "flagid", _semantic),
+                                                core=_core(_semantic))
 
 
 @builtin
@@ -220,12 +208,12 @@ def block_wait_flag(mode, pipe, flagid, _semantic=None):
         access ``flagid + 16`` on Cube.
     """
     mode = _mode(mode)
-    max_flag_id = MAX_INTRA_FLAG_ID if mode == MODE.INTRA.value else MAX_BLOCK_FLAG_ID
-    _semantic.builder.create_tla_block_wait_flag(mode, _pipe(pipe), _id(flagid, "flagid", max_flag_id, _semantic))
+    _semantic.builder.create_tla_block_wait_flag(mode, _pipe(pipe), _id(flagid, "flagid", _semantic),
+                                                 core=_core(_semantic))
 
 
 def _buffer_sync_args(bufid, pipe, mode, semantic):
-    bufid = _id(bufid, "bufid", MAX_BUFFER_ID, semantic)
+    bufid = _id(bufid, "bufid", semantic)
     pipe = _pipe(pipe)
     nonblocking = _unwrap_if_constexpr(mode)
     if type(nonblocking) is not bool:
@@ -259,7 +247,7 @@ def mutex_lock(bufid, pipe, mode=False, _semantic=None):
         Runtime IDs are cast to ``int64`` without bounds checks or clamping.
         This is a hardware pipeline token, not a host-side Python mutex.
     """
-    _semantic.builder.create_tla_mutex_lock(*_buffer_sync_args(bufid, pipe, mode, _semantic))
+    _semantic.builder.create_tla_mutex_lock(*_buffer_sync_args(bufid, pipe, mode, _semantic), core=_core(_semantic))
 
 
 @builtin
@@ -283,7 +271,7 @@ def mutex_unlock(bufid, pipe, mode=False, _semantic=None):
         inserted. Arrange the release as part of the token protocol used by
         :func:`mutex_lock`.
     """
-    _semantic.builder.create_tla_mutex_unlock(*_buffer_sync_args(bufid, pipe, mode, _semantic))
+    _semantic.builder.create_tla_mutex_unlock(*_buffer_sync_args(bufid, pipe, mode, _semantic), core=_core(_semantic))
 
 
 @builtin

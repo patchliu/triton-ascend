@@ -45,8 +45,8 @@ The default `all` auto-degrades to `ir` when no NPU is available.
 ## How to verify
 
 Install the AscendNPU-IR Python bindings for the NPU-IR revision used by
-Triton-Ascend. The package must provide `bishengir.dialects.hivm` and
-`bishengir.dialects.hivmave` for both offline IR and NPU tests.
+Triton-Ascend. The package must provide `bishengir.tla.ops` and
+`bishengir.tla.simd` for both offline IR and NPU tests.
 
 ```bash
 cd third_party/ascend/unittest/tla_ut/simd

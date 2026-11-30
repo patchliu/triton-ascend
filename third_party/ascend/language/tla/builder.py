@@ -17,23 +17,36 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
-"""Attach the NPU-IR builder to a TLA AST code generator."""
+"""Attach the NPU-IR operation builders to the Triton frontend."""
+
+from functools import partial
 
 
 def setup_unified_builder(builder, context, arch):
     from .dispatch import register_with_dispatch
+
     try:
+        from bishengir.tla import ops, simd
+
         from ._npuir_builder import NpuirBuilder
     except ModuleNotFoundError as error:
         if error.name and error.name.startswith("bishengir"):
-            raise RuntimeError("TLA requires the AscendNPU-IR Python bindings for HIVM and AVE") from error
+            raise RuntimeError("TLA requires the AscendNPU-IR Python package with bishengir.tla") from error
         raise
 
     register_with_dispatch()
     npuir = NpuirBuilder(builder, context, arch)
-    for name in dir(npuir):
-        if name.startswith("create_") or name in {
-                "get_scope_entry_block", "parse_attr", "scope_return", "pipeline_yield"
-        }:
-            setattr(builder, name, getattr(npuir, name))
-    return npuir
+    for module in (ops, simd):
+        for name, op in vars(module).items():
+            if name.startswith("create_"):
+                setattr(builder, name, partial(npuir.emit, op))
+
+    builder.create_tla_buffer_type = partial(npuir.create_type, ops.buffer_type)
+    builder.create_tla_vector_type = partial(npuir.create_type, ops.vector_type)
+    builder.scope_return = partial(npuir.emit, ops.scope_return)
+    builder.pipeline_yield = partial(npuir.emit, ops.pipeline_yield)
+    builder.create_tla_pointer_view = npuir.create_tla_pointer_view
+    builder.create_tla_stage = npuir.create_tla_stage
+    builder.create_tla_pipeline = npuir.create_tla_pipeline
+    builder.get_scope_entry_block = npuir.get_scope_entry_block
+    builder.parse_attr = npuir.parse_attr
