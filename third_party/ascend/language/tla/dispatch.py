@@ -1,8 +1,7 @@
 """Dispatch handlers for TLA ``with tla.scope.*`` statements.
 
 ``register_with_dispatch()`` merges ``TLA_WITH_DISPATCH`` into the community
-``WITH_DISPATCH`` registry; it runs inside ``setup_unified_builder`` (mounted
-in ``CodeGenerator.__init__`` by the patch) before any kernel compiles.
+``WITH_DISPATCH`` registry when the TLA code generator installs its builder.
 ``triton.compiler`` is imported lazily because ``tla`` loads during
 ``triton.language`` init, when a module-level import would deadlock.
 """

@@ -24,6 +24,7 @@ import triton.language as tl
 from triton.compiler.code_generator import CodeGenerator, enter_sub_region, flatten_values_to_ir
 from triton.language.core import _unwrap_if_constexpr, base_value
 
+from .builder import setup_unified_builder
 from ._options import _EXTRA_OPTIONS, _PIPELINE_MODE, _PRELOAD_LOOP, preload_override
 from .scope import cube, pipeline, vector
 
@@ -118,6 +119,10 @@ class TLACodeGenerator(CodeGenerator):
     _tla_pipeline = None
     _scope_depth = 0
 
+    def __init__(self, context, *args, options, **kwargs):
+        super().__init__(context, *args, options=options, **kwargs)
+        setup_unified_builder(self.builder, context, getattr(options, "arch", "") or "")
+
     def visit_With(self, node):
         self._scope_depth += 1
         try:
@@ -148,7 +153,7 @@ class TLACodeGenerator(CodeGenerator):
         builder = self.builder
         with enter_sub_region(self) as (liveins, _):
             loop, iv, can_preload = builder.create_tla_pipeline(stop.handle)
-            body = loop.get_body(0)
+            body = builder.get_scope_entry_block(loop)
             builder.set_insertion_point_to_end(body)
             self.set_value(node.target.id, tl.tensor(iv, tl.int64))
             tasks = self._tla_pipeline = _PipelineTasks(body)
@@ -169,7 +174,7 @@ class TLACodeGenerator(CodeGenerator):
             if preload or self.module.get_int_attr(_PIPELINE_MODE) is None:
                 self.module.set_attr(_PIPELINE_MODE, builder.get_int32_attr(int(preload)))
             builder.set_insertion_point_to_end(body)
-            builder.create_yield_op([])
+            builder.pipeline_yield()
 
     def _check_pipeline_carries(self, liveins, induction_var):
         for name, before in liveins.items():

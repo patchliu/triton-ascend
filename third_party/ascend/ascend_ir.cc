@@ -44,10 +44,14 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Parser/Parser.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/IR/Instructions.h"
@@ -62,6 +66,10 @@ namespace py = pybind11;
 #include "Utils/AscendNPUIROpBuilder.h"
 
 namespace {
+struct OperationHandle : OpState {
+  explicit OperationHandle(Operation *op) : OpState(op) {}
+};
+
 MLIRContext *gDefaultAscendContext = nullptr;
 
 MLIRContext *resolveContext(const py::object &contextObj) {
@@ -1310,6 +1318,96 @@ void init_ascend_ir(py::module &&m) {
              ctx->allowUnregisteredDialects();
              return mlir::parseAttribute(value, ctx);
            })
+      .def("parse_type",
+           [](AscendNPUIROpBuilder &self, const std::string &text) {
+             Type type = mlir::parseType(text, self.getBuilder().getContext());
+             if (!type)
+               throw py::value_error("Invalid builder type: " + text);
+             return type;
+           })
+      .def("insert_ir_fragment",
+           [](AscendNPUIROpBuilder &self, const std::string &text,
+              const std::vector<Value> &operands) {
+             auto &builder = self.getBuilder();
+             auto *context = builder.getContext();
+             context->getOrLoadDialect<memref::MemRefDialect>();
+             context->getOrLoadDialect<vector::VectorDialect>();
+             // The fragment may depend on enclosing scopes and target
+             // attributes. Verify after insertion, as part of the full module.
+             auto module =
+                 parseSourceString<ModuleOp>(text, ParserConfig(context, false));
+             if (!module)
+               throw py::value_error("Could not parse the IR fragment");
+             module->walk([](Operation *op) {
+               auto name = op->getName();
+               if (!name.isRegistered())
+                 throw py::value_error("Unregistered IR fragment operation: " +
+                                       name.getStringRef().str());
+             });
+             auto &ops = module->getBody()->getOperations();
+             auto fragment = llvm::hasSingleElement(ops)
+                                 ? dyn_cast<scf::ExecuteRegionOp>(ops.front())
+                                 : scf::ExecuteRegionOp{};
+             if (!fragment || !llvm::hasSingleElement(fragment.getRegion()))
+               throw py::value_error("Expected a single IR fragment block");
+             auto &body = fragment.getRegion().front();
+             scf::YieldOp ret;
+             if (fragment->hasAttr("triton.fragment_results")) {
+               ret = dyn_cast_or_null<scf::YieldOp>(
+                   body.empty() ? nullptr : &body.back());
+               if (!ret)
+                 throw py::value_error("Expected IR fragment results");
+             }
+             if (body.getNumArguments() != operands.size())
+               throw py::value_error("Invalid IR fragment signature");
+             IRMapping mapping;
+             for (auto [arg, operand] :
+                  llvm::zip_equal(body.getArguments(), operands)) {
+               if (arg.getType() != operand.getType())
+                 throw py::value_error("IR fragment operand type mismatch");
+               mapping.map(arg, operand);
+             }
+             std::vector<OpState> operations;
+             for (auto &op : body) {
+               if (&op == ret.getOperation())
+                 break;
+               Operation *inserted = builder.clone(op, mapping);
+               inserted->walk([&](Operation *nested) {
+                 nested->setLoc(self.getLastLoc());
+               });
+               operations.push_back(OperationHandle(inserted));
+             }
+             std::vector<Value> results;
+             if (ret) {
+               for (Value result : ret.getOperands())
+                 results.push_back(mapping.lookup(result));
+             }
+             return std::make_pair(std::move(operations), std::move(results));
+           })
+      .def("get_integer_constant",
+           [](AscendNPUIROpBuilder &, Value value) -> std::optional<int64_t> {
+             auto op = value.getDefiningOp<arith::ConstantIntOp>();
+             if (!op)
+               return std::nullopt;
+             return op.value();
+           })
+      .def("set_op_attr",
+           [](AscendNPUIROpBuilder &, Operation &op,
+              const std::string &name, Attribute value) {
+             op.setAttr(name, value);
+           })
+      .def("move_op_to_end",
+           [](AscendNPUIROpBuilder &, OpState op, Block &block) {
+             op->moveBefore(&block, block.end());
+           })
+      .def("get_entry_block",
+           [](AscendNPUIROpBuilder &, OpState op) -> Block & {
+             auto &region = op->getRegion(0);
+             if (region.empty())
+               region.emplaceBlock();
+             return region.front();
+           },
+           py::return_value_policy::reference)
       .def("get_affine_map_attr",
            [](AscendNPUIROpBuilder &self, AffineMap affineMap) -> Attribute {
              return AffineMapAttr::get(affineMap);

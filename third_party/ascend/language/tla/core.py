@@ -82,7 +82,7 @@ class AddressSpace(Enum):
     L0B_SF = "l0b_sf"
 
 
-# Frontend space names; "gm"/"ub"/"ssbuf" map 1:1, the rest as in tla_builder.cc.
+# Frontend space names; "gm"/"ub"/"ssbuf" map 1:1, the rest as in the NPU-IR builder.
 SPACES = ("gm", "ub", "l1", "l0a", "l0b", "l0c", "ssbuf", "bt", "fb")
 _HIVM_SCOPE = {
     "gm": "gm", "ub": "ub", "l1": "cbuf", "l0a": "ca", "l0b": "cb", "l0c": "cc", "ssbuf": "ssbuf", "bt": "biasbuf",

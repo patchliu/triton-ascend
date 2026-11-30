@@ -31,9 +31,7 @@ it with a recording mock builder, so they check the frontend contract:
 - per-op element-type rejection,
 - exact i64 scalar materialization (no double round-trip).
 
-A second group statically cross-checks that every ``create_simd_*`` used from
-Python exists in ``tla_builder.cc`` *and* is whitelisted in ``builder.py``,
-which is the classic way a new binding silently breaks (AttributeError).
+A second group checks that every frontend builder method has an implementation.
 """
 import ast
 import importlib
@@ -1281,73 +1279,54 @@ def test_assume_invalid_inputs_never_reach_builder():
 # --------------------------------------------------------------------------
 
 
-def test_every_python_builder_call_is_bound_and_whitelisted():
-    # SIMD bindings live in tla/cpp/tla_builder.cc; the shared Ascend builder
-    # (ascend_ir.cc) contributes the generic ones (create_annotation_mark, ...).
-    cpp = (_TLA_DIR / "cpp" / "tla_builder.cc").read_text()
-    shared_cpp = (_TLA_DIR.parents[1] / "ascend_ir.cc").read_text()
-    bound = set(re.findall(r'\.def\(\s*"(create_[a-z0-9_]+)"', cpp + shared_cpp))
-    # Scalar expressions also use the underlying Triton builder directly;
-    # those methods already exist and must not be rebound through Ascend.
+def test_every_python_builder_call_has_an_implementation():
+    implementations = set()
+    for path in (_TLA_DIR / "_npuir_builder.py", _TLA_DIR / "_npuir_simd.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.FunctionDef):
+                implementations.add(node.name)
+            if isinstance(node, ast.Assign):
+                implementations.update(target.id for target in node.targets if isinstance(target, ast.Name))
+
+    # Scalar expressions still use the generic Triton builder.
     base_cpp = (_TLA_DIR.parents[3] / "python" / "src" / "ir.cc").read_text()
-    base_bound = set(re.findall(r'\.def\(\s*"(create_[a-z0-9_]+)"', base_cpp))
-
-    builder_py = (_TLA_DIR / "builder.py").read_text()
-    tree = ast.parse(builder_py)
-    whitelisted = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "ascend_methods":
-            whitelisted = {elt.value for elt in node.value.elts}
-
+    implementations.update(re.findall(r'\.def\(\s*"(create_[a-z0-9_]+)"', base_cpp))
     used = set()
-    for py in _TLA_DIR.glob("*.py"):
-        used |= set(re.findall(r"builder\.(create_[a-z0-9_]+)\(", py.read_text()))
-
-    assert used, "expected builder.create_* calls in the tla python frontend"
-    assert used <= bound | base_bound, f"used but not bound: {sorted(used - bound - base_bound)}"
-    assert used <= whitelisted | base_bound, (
-        f"used but missing from ascend_methods: {sorted(used - whitelisted - base_bound)}")
+    for path in _TLA_DIR.glob("*.py"):
+        used.update(re.findall(r"builder\.(create_[a-z0-9_]+)\(", path.read_text()))
+    assert used
+    assert used <= implementations, f"missing builder methods: {sorted(used - implementations)}"
 
 
-def test_new_bindings_and_ave_ops_are_present():
-    cpp = (_TLA_DIR / "cpp" / "tla_builder.cc").read_text()
-    builder_py = (_TLA_DIR / "builder.py").read_text()
-    for name in ("create_simd_binary_scalar", "create_simd_vdup", "create_simd_scalar_int", "create_simd_shift",
-                 "create_simd_shift_scalar", "create_simd_vpack", "create_simd_pld", "create_simd_pst",
-                 "create_simd_vgather", "create_simd_vunpack"):
-        assert f'"{name}"' in cpp, f"{name} not bound"
-        assert f"'{name}'" in builder_py, f"{name} not whitelisted"
-    # each API must map to its own AVE op, not to a reduce/splat stand-in
-    for ave_op in ("hivmave::VFDivOp", "hivmave::VFDivFHPOp", "hivmave::VFExpOp", "hivmave::VFBroadcastScalarMaskOp",
-                   "hivmave::VFMaxOp", "hivmave::VFMinOp", "hivmave::VMaxUIOp", "hivmave::VMinUIOp",
-                   "hivmave::VFMaxsOp", "hivmave::VMaxsUIOp", "hivmave::VFAbsOp", "hivmave::VFNegOp",
-                   "hivmave::VFNotOp", "hivmave::VFReluOp", "hivmave::VFAbsDiffOp", "hivmave::VFExpdifOp",
-                   "hivmave::VFVpackOp", "hivmave::VFShlOp", "hivmave::VFShrOp", "hivmave::VFShlsOp",
-                   "hivmave::VFLRelusOp", "hivmave::VFPReluOp", "hivmave::VFGatherOp", "hivmave::VFExtSIOp",
-                   "hivmave::VFExtUIOp"):
-        assert ave_op in cpp, f"{ave_op} missing from tla_builder.cc"
-    assert '"divfhp"' in cpp, "VFDivFHPOp builder kind is not dispatched"
-    # vdup must not be routed through the unmasked scalar_broadcast
-    vdup_block = cpp[cpp.index('"create_simd_vdup"'):cpp.index('"create_simd_vcvt"')]
-    assert "VFBroadcastScalarMaskOp" in vdup_block
-    assert "VFBroadcastScalarOp" not in vdup_block.replace("VFBroadcastScalarMaskOp", "")
-    # mode must be consumed by a real lowering, not a decorative attr or a
-    # discarded argument: MERGING materializes a +0 merge source and selects it.
-    assert "applySimdMode" in cpp
-    mode_block = cpp[cpp.index("Value applySimdMode"):cpp.index("} // namespace")]
-    assert '"zeroing"' in mode_block and '"merging"' in mode_block
-    assert "IntegerAttr::get(elemTy, 0)" in mode_block
-    assert "FloatAttr::get(elemTy, 0.0)" in mode_block
-    assert "hivmave::VFBroadcastScalarOp" in mode_block
-    assert "hivmave::VFSelectOp" in mode_block
-    assert "(void)mode" not in cpp
-    # every mode-taking binding exposes the default and forwards it
-    for binding in ("create_simd_binary", "create_simd_binary_scalar", "create_simd_unary", "create_simd_vdup",
-                    "create_simd_vbroadcast"):
-        start = cpp.index(f'"{binding}"')
-        block = cpp[start:cpp.index(".def(", start)]
-        assert "std::string mode" in block, binding
-        assert 'py::arg("mode") = "zeroing"' in block, binding
+def test_simd_op_selection_and_merge():
+    ir = pytest.importorskip("bishengir.ir")
+    from bishengir.dialects import func
+
+    builder = _source_package()("tla_src._npuir_simd").SimdBuilder()
+    # Exercise the NPU-IR constructors with actual SSA values. Device tests
+    # exercise the same constructors through the Triton AST and JIT.
+    builder._emit = lambda build, *args, **kwargs: build(builder, *args, **kwargs)
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.create()
+        v64f32 = ir.Type.parse("vector<64xf32>")
+        p64 = ir.Type.parse("vector<64xi1>")
+        with ir.InsertionPoint(module.body):
+            fn = func.FuncOp("simd", ([v64f32, v64f32, p64, ir.F32Type.get()], []))
+        block = fn.add_entry_block()
+        lhs, rhs, mask, scalar = block.arguments
+        with ir.InsertionPoint(block):
+            exact = builder.create_simd_binary("divfhp", lhs, rhs, mask)
+            regular = builder.create_simd_binary("div", lhs, rhs, mask)
+            dup = builder.create_simd_vdup(scalar, "f32", 64, mask)
+            merged = builder.create_simd_vdup(scalar, "f32", 64, mask, mode="merging")
+            func.ReturnOp([])
+        assert exact.owner.name == "ave.hir.vdivfhp"
+        assert regular.owner.name == "ave.hir.vdiv"
+        assert dup.owner.name == "ave.hir.broadcast"
+        assert merged.owner.name == "ave.hir.vsel"
+        zero = merged.owner.operands[2]
+        assert zero.owner.name == "ave.hir.scalar_broadcast"
+        assert ir.FloatAttr(zero.owner.operands[0].owner.attributes["value"]).value == 0.0
 
 
 def test_public_names_are_defined_and_documented():

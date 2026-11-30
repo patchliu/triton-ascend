@@ -21,7 +21,7 @@
 SIMD vector-register primitives for the engram_fused_weight decode chains.
 
 SIMD primitives use AVE dialect ops (``ave.hir.*``) built through
-``tla_builder.cc`` bindings. Some interfaces compose multiple AVE ops:
+the NPU-IR Python builder. Some interfaces compose multiple AVE ops:
 
 ============================  ==========================================
 API                           AVE op
@@ -65,8 +65,8 @@ against the destination on its V920 software-merge path).  ``vcvt`` has no
 same-typed operand and rejects ``MODE.MERGING``.  ``vgather``/``vld`` and
 ``vunpack`` produce zero inactive results with either mode; their docstrings
 describe memory-access and output-mask semantics. The other register ops
-forward ``MERGING`` to the TLA C++ builder (``tla_builder.cc``
-``applySimdMode``), whose legacy merge source is a same-typed ``+0`` SSA
+forward ``MERGING`` to the NPU-IR Python builder, whose merge source is a
+same-typed ``+0`` SSA
 vector: both modes read inactive lanes as zero there; use an explicit
 ``vsel(mask, op(...), old_value)`` when inactive lanes must keep their
 previous value.  The 16/32-bit unsigned integer division software sequence
@@ -273,7 +273,7 @@ class MODE(str, enum.Enum):
     ``vsel(mask, vcvt(...), keep)`` explicitly there. ``vgather``/``vld``
     and ``vunpack`` return zero in inactive output lanes under both modes.
     The other register ops forward ``MERGING`` to the C++ builder's legacy
-    ``+0`` merge (``tla_builder.cc`` ``applySimdMode``): both modes read
+    ``+0`` merge (NPU-IR builder): both modes read
     inactive lanes as zero there.
     """
 
@@ -286,7 +286,7 @@ class MODE(str, enum.Enum):
 
 _MODE_ZEROING_ALIASES = ("MODE_ZEROING", "ZEROING")
 _MODE_MERGING_ALIASES = ("MODE_MERGING", "MERGING")
-# Builder-side spelling for wrappers using tla_builder.cc::applySimdMode.
+# Builder-side spelling for wrappers using the NPU-IR builder.
 # Each API defines its merge source and whether the two modes need distinct IR.
 _MODE_BUILDER_NAMES = {MODE.ZEROING: "zeroing", MODE.MERGING: "merging"}
 

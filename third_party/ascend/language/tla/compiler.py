@@ -23,8 +23,7 @@ This does not define a device launcher ABI. Standard Triton ASTSource accepts
 pointer strings; this entry point accepts tla.buffer_type without creating
 pointer tensors or changing Triton's global type parser.
 
-The TLA wiring is self-contained: ``setup_unified_builder`` (mounted in
-``CodeGenerator.__init__`` by the patch) registers the ``with tla.scope.*``
+The TLA code generator installs the NPU-IR builder and registers the ``with tla.scope.*``
 handlers and attaches the TLA builder methods.
 """
 import re
@@ -90,7 +89,9 @@ def lower_ttir(module, context, output_dir=None):
         raise RuntimeError("tla_to_linalg produced invalid IR")
     _infer_tla_kernel_mode(module, context)
     ascend_binding.ir.remove_attr(module, _PIPELINE_MODE)
-    ascend_binding.ir.lower_tla_sync_all(module)
+    from ._npuir_builder import lower_sync_all
+
+    lower_sync_all(module, context)
     if output_dir is not None:
         (output_dir / "01_linalg.mlir").write_text(str(module))
     check_ttadapter(module)
@@ -146,7 +147,7 @@ def _infer_tla_kernel_mode(module, context):
     core_type = infer_func_core_type(module)
     if core_type is None:
         return
-    builder = ascend_ir.tla_builder(context, "")
+    builder = ascend_ir.ascendnpu_ir_builder(context)
     builder.set_op_attr(entry, "hivm.func_core_type", builder.parse_attr(f"#hivm.func_core_type<{core_type}>"))
     builder.set_op_attr(entry, "mix_mode", builder.get_string_attr("aiv" if core_type == "AIV" else "mix"))
     module.set_attr("hivm.module_core_type", builder.parse_attr(f"#hivm.module_core_type<{core_type}>"))
@@ -225,12 +226,6 @@ def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, att
                                  jit_fn=fn, is_kernel=True, file_name=file_name, begin_line=begin_line, options=options,
                                  codegen_fns={}, module_map={}, module=module, is_gluon=False)
     arch = getattr(options, "arch", None)
-    # Mount the TLA builder on the code generator before visiting the AST.
-    from triton.language.extra.tla.builder import setup_unified_builder
-
-    tla_builder = ascend_ir.tla_builder(context, arch or "")
-    tla_builder.set_loc(file_name, begin_line, 0)
-    setup_unified_builder(generator.builder, tla_builder)
     generator.visit(fn.parse())
     module = generator.module
     module.context = context
