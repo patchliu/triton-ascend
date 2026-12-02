@@ -79,10 +79,10 @@ def check_param_contracts():
         assert "memref.alloc" not in text and "pointer_cast" not in text
     text = route_ir("ub", "l1", None, "ub_l1")
     assert "hivm.hir.copy " in text
-    errors = [("l1", "fb", tla.CopyL12FBParams(), "fb", "no L1->FixBUF"),
+    errors = [("l1", "fb", tla.CopyL12FBParams(), "fb", "L1-to-FixBUF DMA has no backend operation"),
               ("l1", "l0a", tla.CopyL1ToL0Params(actual_batch=1), "l0", "actual_batch"),
-              ("gm", "l1", tla.LoadGM2UBParams(), "l1", "expected LoadGM2L1Params"),
-              ("gm", "ub", None, "ub_l1", "DMA interface expects")]
+              ("gm", "l1", tla.LoadGM2UBParams(), "l1", "params must be LoadGM2L1Params"),
+              ("gm", "ub", None, "ub_l1", "TLA DMA requires ub to l1")]
     for src, dst, p, name, message in errors:
         with pytest.raises(Exception, match=message):
             route_ir(src, dst, p, name)

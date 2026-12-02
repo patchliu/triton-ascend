@@ -102,10 +102,10 @@ def test_ir(case, output_dir=None):
     elif case["mode"] == "gm_subview":
         assert text.count("memref.subview") == 2, "GM slice + UB tile carve"
         assert "strided<[256, 1], offset: ?>" in text, "pitched GM subview result"
-        assert "strided<[128, 1], offset: ?>" in text, "UB tile carve result"
+        assert "strided<[128, 1]>" in text, "UB tile carve result"
     else:  # ub_dyn
         assert text.count("memref.subview") == 1
-        assert "strided<[?, 1], offset: ?>" in text, "runtime pitch must stay dynamic on the entry"
+        assert "strided<[?, 1]>" in text, "runtime pitch must stay dynamic on the entry"
         assert "strided<[256, 1], offset: ?>" in text, "pitched UB subview result"
     # Dynamic extents map to '?' in the memref types instead of specializing.
     assert "memref<?x128x" in text

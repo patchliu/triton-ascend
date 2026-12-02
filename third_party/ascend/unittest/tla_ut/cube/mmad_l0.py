@@ -41,10 +41,10 @@ CONFIGS = [
 ]
 
 INVALID_DTYPES = [
-    (tl.float16, tl.bfloat16, tl.float32, "a and b must have same dtype"),
-    (tl.bfloat16, tl.float16, tl.float32, "a and b must have same dtype"),
-    (tl.float32, tl.float32, tl.float32, "a must have dtype"),
-    (tl.bfloat16, tl.bfloat16, tl.bfloat16, "acc must have dtype"),
+    (tl.float16, tl.bfloat16, tl.float32, "a and b must have matching element types"),
+    (tl.bfloat16, tl.float16, tl.float32, "a and b must have matching element types"),
+    (tl.float32, tl.float32, tl.float32, "l0a expects shape"),
+    (tl.bfloat16, tl.bfloat16, tl.bfloat16, "l0c expects shape"),
 ]
 
 
@@ -254,7 +254,7 @@ def test_ir_operands(offset, unit, dtype):
 def test_ir_invalid_dtypes(a_dtype, b_dtype, acc_dtype, message):
     signature = dict(A=tla.buffer_type((3, 2, 16, 16), a_dtype, "l0a"), B=tla.buffer_type(
         (3, 4, 16, 16), b_dtype, "l0b"), C=tla.buffer_type((4, 2, 16, 16), acc_dtype, "l0c"), Clear="i1")
-    with pytest.raises((CompilationError, ValueError), match=re.escape("tla.cube.mmad_l0 " + message)):
+    with pytest.raises((CompilationError, ValueError), match=re.escape("mmad_l0 " + message)):
         compile_offline(l0_operand_contract, signature, dict(UNIT=None), options=A5Options())
 
 

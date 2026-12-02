@@ -19,6 +19,8 @@
 # THE SOFTWARE.
 """JIT compilation through the TLA frontend."""
 from hashlib import sha256
+from functools import lru_cache
+from pathlib import Path
 
 from triton.compiler.compiler import ASTSource, CompiledKernel
 from triton.runtime.driver import driver
@@ -28,13 +30,24 @@ from ._backend import compile_tla, make_backend
 from ._options import _EXTRA_OPTIONS, normalize_extra_options
 
 
+@lru_cache(maxsize=1)
+def _api_hash():
+    import bishengir.tla
+    root = Path(bishengir.tla.__file__).parent
+    digest = sha256()
+    for source in sorted(root.glob("*.py")):
+        digest.update(source.name.encode())
+        digest.update(source.read_bytes())
+    return digest.hexdigest()
+
+
 class TLASTSource(ASTSource):
 
     def parse_options(self):
         return {"_frontend_kind": "tla"}
 
     def hash(self):
-        return sha256(f"tla:{super().hash()}".encode()).hexdigest()
+        return sha256(f"tla:{_api_hash()}:{super().hash()}".encode()).hexdigest()
 
     def make_ir(self, target, options, codegen_fns, module_map, context):
         from triton.language.extra.tla.compiler import ast_to_ttir

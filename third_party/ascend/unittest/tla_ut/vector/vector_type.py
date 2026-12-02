@@ -39,27 +39,30 @@ def test_invalid_element_type(dtype):
         tla.vector_type(64, dtype)
 
 
-class NoBuilder:
-    """Invalid inputs must fail before reaching any builder operation."""
-
-    @property
-    def builder(self):
-        raise AssertionError("invalid SIMD input reached the builder")
+@tla.jit
+def _invalid_vector_inputs(a, b, mask, OP: tl.constexpr):
+    with tla.scope.simd():
+        if OP == "add":
+            tla.simd.vadd(a, b)
+        elif OP == "select":
+            tla.simd.vsel(mask, a, b)
+        else:
+            tla.simd.vreduce_min((a, a, b))
 
 
 def test_operand_validation():
-    sem = NoBuilder()
-    vec = tla.vector(None, tla.vector_type(64, tl.float32))
-    tensor = tl.tensor(None, tl.block_type(tl.float32, [64]))
-    with pytest.raises(TypeError, match="tla.vector"):
-        tla.simd.vadd(tensor, tensor, _semantic=sem)
-    with pytest.raises(ValueError, match="same-typed"):
-        tla.simd.vadd(vec, tla.vector(None, tla.vector_type(128, tl.float32)), _semantic=sem)
-    for mask in (vec, tla.vector(None, tla.vector_type(128, tl.int1))):
-        with pytest.raises(ValueError, match="mask must be"):
-            tla.simd.vsel(mask, vec, vec, _semantic=sem)
-    with pytest.raises(TypeError, match="tla.vector"):
-        tla.simd.vreduce_min([vec, vec, tensor], _semantic=sem)
+    vector = tla.vector_type(64, tl.float32)
+    tensor = tl.block_type(tl.float32, [64])
+    mask = tla.vector_type(64, tl.int1)
+    for operation, a, b, predicate, message in (
+        ("add", tensor, tensor, mask, "scalar tensors or tla.vector"),
+        ("add", vector, tla.vector_type(128, tl.float32), mask, "matching vector"),
+        ("select", vector, vector, vector, "predicate with 64 lanes"),
+        ("select", vector, vector, tla.vector_type(128, tl.int1), "predicate with 64 lanes"),
+        ("reduce", vector, tensor, mask, "scalar tensors or tla.vector"),
+    ):
+        with pytest.raises(Exception, match=message):
+            compile_offline(_invalid_vector_inputs, {"a": a, "b": b, "mask": predicate}, {"OP": operation})
 
 
 @tr.jit

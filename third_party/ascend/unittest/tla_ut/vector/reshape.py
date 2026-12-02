@@ -108,7 +108,7 @@ def test_ir(output_dir=None):
     # CompilationError, keeping the message).
     rejects = {
         reshape_strided: "contiguous row-major",
-        reshape_count_mismatch: "element count mismatch",
+        reshape_count_mismatch: "requires the same element count",
     }
     for fn, reason in rejects.items():
         try:

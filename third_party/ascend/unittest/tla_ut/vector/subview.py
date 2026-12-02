@@ -85,10 +85,14 @@ def test_ir(case, output_dir=None):
     assert ast.count("memref.alloc()") == 1, "views must share the original allocation"
     if case["mode"] != "pitched":
         assert "memref.collapse_shape" in ast and "memref.expand_shape" in ast
-        assert "strided<[1040, 1], offset: ?>" in ast
+        if case["mode"] == "prefix":
+            assert "into memref<8x1040x" in ast
+        else:
+            offset = "128" if case["mode"] == "static_offset" else "?"
+            assert f"strided<[1040, 1], offset: {offset}>" in ast
     else:
         assert "memref.expand_shape" not in ast
-        assert "strided<[2064, 1], offset: ?>" in ast
+        assert "strided<[2064, 1]>" in ast
     if case["mode"] == "nested_offset":
         assert ast.count("memref.subview") == 2
     text = str(lower_offline(module, ctx, output_dir=output_dir))

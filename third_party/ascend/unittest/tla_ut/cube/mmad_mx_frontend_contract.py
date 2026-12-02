@@ -37,6 +37,7 @@ if "mmad_mx_tla_src" not in sys.modules:
     package = types.ModuleType("mmad_mx_tla_src")
     package.__path__ = [str(TLA_DIR)]
     sys.modules["mmad_mx_tla_src"] = package
+    importlib.import_module("mmad_mx_tla_src._api").register_api_modules()
 cube = importlib.import_module("mmad_mx_tla_src.cube")
 core = importlib.import_module("mmad_mx_tla_src.core")
 dma = importlib.import_module("mmad_mx_tla_src.dma")

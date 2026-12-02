@@ -198,7 +198,7 @@ def test_scalar_buffer_roundtrip_ir():
                      output_index="i32")
     mod, ctx = compile_offline(scalar_buffer_roundtrip, signature, {"DTYPE": tl.int32})
     text = str(lower_offline(mod, ctx))
-    assert "memref.subview" in text and "arith.extui" in text
+    assert "memref.subview" in text and "arith.index_castui" in text
     assert text.count("memref.alloc") == 1
     for op in ("memref.load", "memref.store"):
         accesses = [line for line in text.splitlines() if f"{op} " in line]

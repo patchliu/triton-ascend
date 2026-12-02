@@ -73,6 +73,10 @@ from triton.language.core import constexpr, program_id, range, static_assert, st
 from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
+from ._api import register_api_modules as _register_api_modules
+
+_register_api_modules()
+
 from .alloc import alloc
 from .fill import fill
 from .dma import (

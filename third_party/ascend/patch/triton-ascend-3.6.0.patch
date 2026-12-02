@@ -661,6 +661,15 @@ index c572f81e3..4b4332368 100644
                  args[i] = language.core.constexpr(arg)
          args_cst = find_paths_if(args, lambda _, x: _is_constexpr(x))
          args_cst = {path: get_iterable_path(args, path) for path in args_cst}
+@@ -1311,7 +1365,7 @@ class CodeGenerator(ast.NodeVisitor):
+                 for arg in args
+             ]
+             prototype = ASTFunction([], arg_types, args_cst, dict())
+-            generator = CodeGenerator(self.context, prototype, fn.get_capture_scope(), module=self.module, jit_fn=fn,
++            generator = type(self)(self.context, prototype, fn.get_capture_scope(), module=self.module, jit_fn=fn,
+                                       function_name=fn_name, function_types=self.function_ret_types,
+                                       noinline=fn.noinline, file_name=file_name, begin_line=begin_line,
+                                       options=self.builder.options, codegen_fns=self.builder.codegen_fns,
 @@ -1340,6 +1394,11 @@ class CodeGenerator(ast.NodeVisitor):
              return self.call_JitFunction(fn, args, kws)
          if (hasattr(fn, '__self__') and _is_triton_value(fn.__self__)) or language.core.is_builtin(fn) or isinstance(
@@ -2161,3 +2170,16 @@ index 04d548c9a..3e57e70b6 100644
          "fp8e4nv": float8e4nv,
          "fp8e4b8": float8e4b8,
          "fp8e5": float8e5,
+
+diff --git a/python/triton/language/extra/__init__.py b/python/triton/language/extra/__init__.py
+--- a/python/triton/language/extra/__init__.py
++++ b/python/triton/language/extra/__init__.py
+@@ -9,4 +9,8 @@
+ ):
++    # Import TLA on demand: only TLA needs the NPU-IR Python package.
++    if is_pkg and module_name == "triton.language.extra.tla":
++        _backends.append(module_name)
++        continue
+     # skip .py files (like libdevice.py)
+     if not is_pkg:
+         continue

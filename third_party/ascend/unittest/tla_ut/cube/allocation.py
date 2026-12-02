@@ -90,13 +90,17 @@ def test_enum_and_legacy_types_agree():
     assert enum_type.space == "l0c"
 
 
+@tla.jit
+def _invalid_allocation(SPACE: tl.constexpr, VERSIONS: tl.constexpr):
+    buf = tla.alloc((16, 16), tl.float32, space=SPACE)
+    tla.annotate_multi_buffer(buf, VERSIONS)
+
+
 def test_invalid_allocation_arguments():
-    # Errors must precede builder access; these calls need no native builder.
-    semantic = object()
-    with pytest.raises(ValueError, match="kernel arguments"):
-        tla.alloc((16, 16), tl.float32, space=tla.AddressSpace.GM, _semantic=semantic)
-    with pytest.raises(ValueError, match="positive int"):
-        tla.annotate_multi_buffer(object(), 0, _semantic=semantic)
+    with pytest.raises(Exception, match="kernel arguments"):
+        compile_offline(_invalid_allocation, {}, {"SPACE": tla.AddressSpace.GM, "VERSIONS": 1})
+    with pytest.raises(Exception, match="positive int"):
+        compile_offline(_invalid_allocation, {}, {"SPACE": tla.AddressSpace.UB, "VERSIONS": 0})
 
 
 def _launch(compile_only=False, seed=7):

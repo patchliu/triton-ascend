@@ -39,6 +39,7 @@ if "fill_tla_src" not in sys.modules:
     package = types.ModuleType("fill_tla_src")
     package.__path__ = [str(TLA_DIR)]
     sys.modules["fill_tla_src"] = package
+    importlib.import_module("fill_tla_src._api").register_api_modules()
 fill_mod = importlib.import_module("fill_tla_src.fill")
 core = importlib.import_module("fill_tla_src.core")
 

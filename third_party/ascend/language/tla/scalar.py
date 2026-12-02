@@ -24,6 +24,8 @@ import math
 from triton.language import core as tl
 from triton.language.math import abs as _triton_abs
 
+from bishengir import tla as npuir
+
 from .core import buffer
 from .scope import _check_not_in_simd
 
@@ -69,7 +71,7 @@ def load_scalar(buf, _semantic=None):
     """Load the only element of a GM or UB buffer outside a SIMD VF."""
     _check_not_in_simd("tla.load_scalar", _semantic)
     buf = _check_scalar_buffer(buf, "tla.load_scalar")
-    handle = _semantic.builder.create_tla_load_scalar(buf.handle)
+    handle = _semantic.builder._tla_api.call(npuir.load_scalar, (buf, ), {}).handle
     return tl.tensor(handle, buf.dtype)
 
 
@@ -86,7 +88,7 @@ def store_scalar(buf, value, _semantic=None):
     value = _semantic.to_tensor(value)
     if value.dtype != buf.dtype:
         value = cast(value, buf.dtype, _semantic=_semantic)
-    _semantic.builder.create_tla_store_scalar(buf.handle, value.handle)
+    _semantic.builder._tla_api.call(npuir.store_scalar, (buf, value), {})
 
 
 @tl.builtin

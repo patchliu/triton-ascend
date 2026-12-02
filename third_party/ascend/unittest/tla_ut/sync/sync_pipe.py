@@ -126,7 +126,7 @@ def test_enum_pipes():
         try:
             compile_offline(enum_pipes, {}, {"PIPE": pipe, "CUBE": False})
         except Exception as exc:
-            assert "pipe must be a compile-time tla.sync.PIPE enum member" in str(exc), str(exc)
+            assert "pipe must be a tla.sync.PIPE member" in str(exc), str(exc)
         else:
             raise AssertionError(f"non-enum pipe accepted: {pipe}")
     print("IR PASS: Vector/Cube pipeline enums and non-enum rejection")

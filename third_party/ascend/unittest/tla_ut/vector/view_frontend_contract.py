@@ -36,6 +36,7 @@ if "view_tla_src" not in sys.modules:
     package = types.ModuleType("view_tla_src")
     package.__path__ = [str(TLA_DIR)]
     sys.modules["view_tla_src"] = package
+    importlib.import_module("view_tla_src._api").register_api_modules()
 view = importlib.import_module("view_tla_src.view")
 core = importlib.import_module("view_tla_src.core")
 

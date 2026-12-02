@@ -19,9 +19,9 @@
 # SOFTWARE.
 """Host-side contract tests for the TLA elementwise SIMD ops.
 
-These run on any host with ``triton`` importable -- no AscendNPU-IR build, no
-device.  They load ``language/tla/simd.py`` **from the source tree** and drive
-it with a recording mock builder, so they check the frontend contract:
+These load the in-tree TLA package's registered NPU-IR API without a device.
+The recording-builder assertions predate the NPU-IR migration and still need
+to be converted to real API/IR checks. Their intended contracts include:
 
 - signature/defaults and that internal callers (``math.compensated_rstd``)
   still work with the extended ``vdiv`` signature,
@@ -37,6 +37,7 @@ which is the classic way a new binding silently breaks (AttributeError).
 """
 import ast
 import importlib
+import inspect
 import pathlib
 import re
 import sys
@@ -58,11 +59,12 @@ def _source_package():
         pkg = types.ModuleType("tla_src")
         pkg.__path__ = [str(_TLA_DIR)]
         sys.modules["tla_src"] = pkg
+        importlib.import_module("tla_src._api").register_api_modules()
     return importlib.import_module
 
 
 def _load_simd():
-    """Import the in-tree ``language/tla/simd.py`` as a throwaway package."""
+    """Import the in-tree package's registered SIMD module."""
     return _source_package()("tla_src.simd")
 
 
@@ -251,11 +253,11 @@ class _NoBuilder:
 
 
 def _vec(lanes, dtype):
-    return simd.vector(_Handle("vec"), simd.vector_type(lanes, dtype))
+    return tla_core.vector(_Handle("vec"), tla_core.vector_type(lanes, dtype))
 
 
 def _mask(lanes, dtype=None):
-    return simd.vector(_Handle("mask"), simd.vector_type(lanes, dtype or tl.int1))
+    return tla_core.vector(_Handle("mask"), tla_core.vector_type(lanes, dtype or tl.int1))
 
 
 def _last(sem):
@@ -1351,21 +1353,18 @@ def test_new_bindings_and_ave_ops_are_present():
 
 
 def test_public_names_are_defined_and_documented():
-    src = (_TLA_DIR / "simd.py").read_text()
-    tree = ast.parse(src)
-    defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
     for name in ("vdiv", "vmax", "vmin", "vmaxs", "vexp", "vdup", "vdups", "vdupv", "pld", "pst", "vgather", "vld",
                  "vunpack"):
-        assert name in defined, f"{name} not defined in simd.py"
-        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
-        assert ast.get_docstring(node), f"{name} has no docstring"
+        function = getattr(simd, name)
+        assert callable(function), f"{name} is not callable"
+        assert inspect.getdoc(function), f"{name} has no docstring"
     for name in ("membar", "vci"):
-        assert f'"{name}"' in src
+        assert name in simd.__all__
 
 
 def _buffer(dtype=None, shape=(128, ), space="ub", strides=None, offset=0):
     from tla_src.core import buffer_type
-    return simd.buffer(_Handle("buffer"), buffer_type(shape, dtype or tl.uint8, space, strides, offset))
+    return tla_core.buffer(_Handle("buffer"), buffer_type(shape, dtype or tl.uint8, space, strides, offset))
 
 
 @pytest.mark.parametrize("width", (8, 16, 32))
@@ -1376,7 +1375,7 @@ def test_predicate_memory_dispatch(width, dist, access):
     pred = simd.pld(buf[32] if access else buf, None if access else [32], width=tl.constexpr(width), dist=dist,
                     _semantic=sem)
     name, args = _last(sem)
-    assert pred.type == simd.vector_type(2048 // width, tl.int1)
+    assert pred.type == tla_core.vector_type(2048 // width, tl.int1)
     assert name == "pld" and args[0] is buf.handle and args[1][0].ty == 32
     assert args[2:] == (2048 // width, dist, f"pb{width}")
     if access:
@@ -1447,7 +1446,7 @@ def test_predicate_memory_bounds_and_layout_controls():
 def test_indexed_load_dispatch(op, dtype, index_dtype, lanes, mode):
     buf, index, mask, sem = _buffer(dtype), _vec(lanes, index_dtype), _mask(lanes), _Semantic()
     result = op(buf[3], index, mask, mode=mode, _semantic=sem)
-    assert result.type == simd.vector_type(lanes, dtype)
+    assert result.type == tla_core.vector_type(lanes, dtype)
     calls = [args for name, args in sem.builder.calls if name == "vgather"]
     assert len(calls) == 1
     assert calls[0][0] is buf.handle and calls[0][1][0].ty == 3
@@ -1498,7 +1497,7 @@ def test_vunpack_result_mask_and_selectors(signed, mode, masked):
     mask = _mask(64) if masked else None
     src = _vec(256, tl.int8)
     result = simd.vunpack(src, tl.int32, mask, pp="pp3", signed=signed, mode=mode, _semantic=sem)
-    assert result.type == simd.vector_type(64, tl.int32)
+    assert result.type == tla_core.vector_type(64, tl.int32)
     assert sem.builder.calls[0] == ("vunpack", (src.handle, "i32", simd.PART.EVEN, "pp3", signed))
     selects = [args for name, args in sem.builder.calls if name == "vsel"]
     assert len(selects) == int(masked)

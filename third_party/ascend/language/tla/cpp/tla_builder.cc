@@ -535,7 +535,8 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
   module.walk([&](Operation *op) {
     features.hasIntraCoreSync |=
         isa<hivm::SetFlagOp, hivm::WaitFlagOp, hivm::PipeBarrierOp,
-            hivm::GetBufOp, hivm::RlsBufOp>(op);
+            hivm::GetBufOp, hivm::RlsBufOp>(op) &&
+        !op->hasAttr("tla.implicit_sync");
     features.hasCrossCoreSync |=
         isa<hivm::SyncBlockOp, hivm::SyncBlockSetOp, hivm::SyncBlockWaitOp,
             hivm::SyncIntraBlockSetOp, hivm::SyncIntraBlockWaitOp>(op);

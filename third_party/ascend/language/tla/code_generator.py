@@ -115,6 +115,19 @@ class _PipelineTasks:
 
 
 class TLACodeGenerator(CodeGenerator):
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from triton._C.libtriton.ascend import ir as ascend_ir
+        from ._api import NpuirAPI
+        from .builder import setup_unified_builder
+
+        native = ascend_ir.tla_builder(self.context, getattr(self.builder.options, "arch", "") or "")
+        setup_unified_builder(self.builder, native)
+        self.builder._tla_api = NpuirAPI(
+            self.builder, ascend_ir.ascendnpu_ir_builder(self.context,
+                                                         getattr(self.builder.options, "arch", "") or ""))
+
     _tla_pipeline = None
     _scope_depth = 0
 
