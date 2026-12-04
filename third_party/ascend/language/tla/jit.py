@@ -26,6 +26,7 @@ from triton.runtime.jit import JITFunction, create_function_from_signature
 
 from ._backend import compile_tla, make_backend
 from ._options import _EXTRA_OPTIONS, normalize_extra_options
+from ._simd_bridge import api_hash
 
 
 class TLASTSource(ASTSource):
@@ -34,7 +35,7 @@ class TLASTSource(ASTSource):
         return {"_frontend_kind": "tla"}
 
     def hash(self):
-        return sha256(f"tla:{super().hash()}".encode()).hexdigest()
+        return sha256(f"tla:{api_hash()}:{super().hash()}".encode()).hexdigest()
 
     def make_ir(self, target, options, codegen_fns, module_map, context):
         from triton.language.extra.tla.compiler import ast_to_ttir
