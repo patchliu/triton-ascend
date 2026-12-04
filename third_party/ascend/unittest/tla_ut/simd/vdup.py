@@ -106,7 +106,7 @@ def test_ir(output_dir=None):
     text = str(module)
     assert text.count("ave.hir.broadcast") == 6, "all six vdup rows use the masked broadcast"
     # The two MERGING rows each append a +0 ``scalar_broadcast`` merge source
-    # (tla_builder.cc::applySimdMode), so scalar_broadcast is expected exactly
+    # by the NPU-IR SIMD API, so scalar_broadcast is expected exactly
     # twice.  The six vdup ops themselves are asserted above via broadcast.
     assert text.count("ave.hir.scalar_broadcast") == 2, "only the MERGING merge source is scalar_broadcast"
     assert text.count("ave.hir.vsel") == 2, "only the two MERGING rows add vsel"

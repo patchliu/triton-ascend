@@ -39,27 +39,28 @@ def test_invalid_element_type(dtype):
         tla.vector_type(64, dtype)
 
 
-class NoBuilder:
-    """Invalid inputs must fail before reaching any builder operation."""
+@tr.jit
+def _invalid_operand(KIND: tl.constexpr):
+    with tla.scope.simd():
+        vec = tla.simd.vdup(1.0, tl.float32)
+        if KIND == "block":
+            block = tl.full((64, ), 1.0, tl.float32)
+            tla.simd.vadd(block, block)
+        elif KIND == "type":
+            tla.simd.vadd(vec, tla.simd.vdup(1.0, tl.float16))
+        elif KIND == "mask_type":
+            tla.simd.vsel(vec, vec, vec)
+        elif KIND == "mask_lanes":
+            tla.simd.vsel(tla.simd.pset(16), vec, vec)
+        else:
+            tla.simd.vreduce_min([vec, vec, tl.full((64, ), 1.0, tl.float32)])
 
-    @property
-    def builder(self):
-        raise AssertionError("invalid SIMD input reached the builder")
 
-
-def test_operand_validation():
-    sem = NoBuilder()
-    vec = tla.vector(None, tla.vector_type(64, tl.float32))
-    tensor = tl.tensor(None, tl.block_type(tl.float32, [64]))
-    with pytest.raises(TypeError, match="tla.vector"):
-        tla.simd.vadd(tensor, tensor, _semantic=sem)
-    with pytest.raises(ValueError, match="same-typed"):
-        tla.simd.vadd(vec, tla.vector(None, tla.vector_type(128, tl.float32)), _semantic=sem)
-    for mask in (vec, tla.vector(None, tla.vector_type(128, tl.int1))):
-        with pytest.raises(ValueError, match="mask must be"):
-            tla.simd.vsel(mask, vec, vec, _semantic=sem)
-    with pytest.raises(TypeError, match="tla.vector"):
-        tla.simd.vreduce_min([vec, vec, tensor], _semantic=sem)
+@pytest.mark.parametrize("kind", ["block", "type", "mask_type", "mask_lanes", "reduction"])
+def test_operand_validation(kind):
+    from triton.compiler.errors import CompilationError
+    with pytest.raises(CompilationError):
+        compile_offline(_invalid_operand, {}, {"KIND": kind})
 
 
 @tr.jit

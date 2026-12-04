@@ -54,7 +54,7 @@ class scope:
     :class:`cube` -> cube core) and the attribute set for the emitted
     ``scope.scope`` (``mlir_attrs``). The Triton code generator routes ``with``
     statements whose context expression evaluates to one of these classes to
-    ``code_generator.handle_scope_with`` via ``TLA_WITH_DISPATCH``, so the
+    ``code_generator.handle_scope_with`` via ``WITH_DISPATCH``, so the
     classes are never instantiated.
     """
 

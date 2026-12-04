@@ -44,11 +44,15 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Types.h"
+#include "mlir/Parser/Parser.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/IR/Instructions.h"
 #include <Python.h>
@@ -1316,6 +1320,54 @@ void init_ascend_ir(py::module &&m) {
              // dialects.
              ctx->allowUnregisteredDialects();
              return mlir::parseAttribute(value, ctx);
+           })
+      .def("insert_ir_fragment",
+           [](AscendNPUIROpBuilder &self, const std::string &text,
+              const std::vector<Value> &operands) {
+             auto &builder = self.getBuilder();
+             auto *context = builder.getContext();
+             context->getOrLoadDialect<memref::MemRefDialect>();
+             context->getOrLoadDialect<vector::VectorDialect>();
+             context->getOrLoadDialect<scf::SCFDialect>();
+             // Enclosing scopes and target attributes are available after
+             // cloning.
+             auto module = parseSourceString<ModuleOp>(
+                 text, ParserConfig(context, false));
+             if (!module)
+               throw py::value_error("Could not parse the IR fragment");
+             module->walk([](Operation *op) {
+               if (!op->getName().isRegistered())
+                 throw py::value_error("Unregistered IR fragment operation: " +
+                                       op->getName().getStringRef().str());
+             });
+             auto &ops = module->getBody()->getOperations();
+             auto fragment = llvm::hasSingleElement(ops)
+                                 ? dyn_cast<scf::ExecuteRegionOp>(ops.front())
+                                 : scf::ExecuteRegionOp{};
+             if (!fragment || !llvm::hasSingleElement(fragment.getRegion()))
+               throw py::value_error("Expected a single IR fragment block");
+             auto &body = fragment.getRegion().front();
+             auto ret = dyn_cast_or_null<scf::YieldOp>(
+                 body.empty() ? nullptr : &body.back());
+             if (!ret || body.getNumArguments() != operands.size())
+               throw py::value_error("Invalid IR fragment signature");
+             IRMapping mapping;
+             for (auto [arg, operand] :
+                  llvm::zip_equal(body.getArguments(), operands)) {
+               if (arg.getType() != operand.getType())
+                 throw py::value_error("IR fragment operand type mismatch");
+               mapping.map(arg, operand);
+             }
+             for (auto &op : body.without_terminator()) {
+               Operation *inserted = builder.clone(op, mapping);
+               inserted->walk([&](Operation *nested) {
+                 nested->setLoc(self.getLastLoc());
+               });
+             }
+             std::vector<Value> results;
+             for (Value result : ret.getOperands())
+               results.push_back(mapping.lookup(result));
+             return results;
            })
       .def("get_affine_map_attr",
            [](AscendNPUIROpBuilder &self, AffineMap affineMap) -> Attribute {
