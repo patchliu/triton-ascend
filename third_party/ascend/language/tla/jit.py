@@ -19,13 +19,42 @@
 # THE SOFTWARE.
 """JIT compilation through the TLA frontend."""
 from hashlib import sha256
+from functools import lru_cache
+from importlib import metadata, util
+from pathlib import Path
 
 from triton.compiler.compiler import ASTSource, CompiledKernel
 from triton.runtime.driver import driver
-from triton.runtime.jit import JITFunction, create_function_from_signature
+from triton.runtime.jit import DependenciesFinder, JITCallable, JITFunction, create_function_from_signature
 
-from ._backend import compile_tla, make_backend
+from ._backend import _bind, compile_tla, make_backend
 from ._options import _EXTRA_OPTIONS, normalize_extra_options
+
+
+@lru_cache(maxsize=1)
+def api_hash():
+    # Include both sides of the Python frontend in the JIT cache key.
+    spec = util.find_spec("npuir")
+    if spec is None:
+        return ""
+    digest = sha256()
+    try:
+        digest.update(metadata.version("ascendnpu-ir").encode())
+    except metadata.PackageNotFoundError:
+        pass  # Source-tree development has no installed distribution metadata.
+    package = Path(next(iter(spec.submodule_search_locations)))
+    identity = package / "_build_info.json"
+    if identity.exists():
+        digest.update(identity.read_bytes())
+    else:
+        for library in sorted((package / "_mlir_libs").glob("*.so")):
+            digest.update(library.read_bytes())
+    roots = (Path(__file__).parent, package / "tla")
+    for root in roots:
+        for source in sorted(root.glob("*.py")):
+            digest.update(source.name.encode())
+            digest.update(source.read_bytes())
+    return digest.hexdigest()
 
 
 class TLASTSource(ASTSource):
@@ -34,18 +63,36 @@ class TLASTSource(ASTSource):
         return {"_frontend_kind": "tla"}
 
     def hash(self):
-        return sha256(f"tla:{super().hash()}".encode()).hexdigest()
+        return sha256(f"tla:{api_hash()}:{super().hash()}".encode()).hexdigest()
 
     def make_ir(self, target, options, codegen_fns, module_map, context):
-        from triton.language.extra.tla.compiler import ast_to_ttir
+        from .compiler import build_module
 
         constexprs = {self.fn.arg_names[i[0]]: value for i, value in self.constants.items()}
-        return ast_to_ttir(self.fn, self.signature, constexprs, context=context, options=options, attrs=self.attrs)
+        return build_module(self.fn, self.signature, constexprs, options, self.attrs)
+
+
+class _DependenciesFinder(DependenciesFinder):
+
+    def record_reference(self, value, *args, **kwargs):
+        if callable(value) and getattr(value, "__module__", "").startswith(
+            ("npuir.tla", "triton.language.extra.tla")):
+            return  # The NPU-IR source tree is included by api_hash().
+        return super().record_reference(value, *args, **kwargs)
+
+    def _update_hash(self, function):
+        if isinstance(function, JITFunction):
+            _cache_key(function)
+        return super()._update_hash(function)
+
+
+_cache_key = _bind(JITCallable.cache_key.fget, DependenciesFinder=_DependenciesFinder)
 
 
 class TLAJITFunction(JITFunction):
     """``@tla.jit``: ``triton.jit`` whose kernels lower via the TLA frontend."""
 
+    cache_key = property(_cache_key)
     ASTSource = TLASTSource
     CompiledKernel = CompiledKernel
     compile = staticmethod(compile_tla)

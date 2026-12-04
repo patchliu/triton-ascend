@@ -72,14 +72,17 @@ class _TLABackend(ascend.AscendBackend):
     def add_stages(self, stages, options, language):
         super().add_stages(stages, options, language)
 
+        stages["ttir"] = lambda module, metadata: module
+
         def ttadapter(module, metadata):
             from .compiler import lower_for_backend
 
             metadata["has_auto_blockify_blacklist_op"] = False
             metadata["tla_compiler_args"] = lower_for_backend(module, options)
-            ascend._export_profile_metadata(module, metadata)
-            ascend._export_program_grid_metadata(module, metadata)
-            text = ascend._serialize_module(module, options)
+            metadata.update(profile_scratch_size=0, profile_scratch_align=1, program_grid_transforms=None,
+                            program_grid_mapping_applied=False, coalesce_factor=1, coalesce_axis=-1,
+                            coalesce_grid_ceil_div=False, row_coalescing_applied=False)
+            text = module.operation.get_asm(enable_debug_info=options.debug)
             if options.debug:
                 ascend.get_dump_manager(metadata["hash"]).put(text, "kernel.ttadapter.mlir", binary=False)
             return text

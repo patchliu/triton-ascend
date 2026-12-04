@@ -17,92 +17,197 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
-"""Offline AST-to-TTIR entry point for explicit TLA memref signatures.
-
-This does not define a device launcher ABI. Standard Triton ASTSource accepts
-pointer strings; this entry point accepts tla.buffer_type without creating
-pointer tensors or changing Triton's global type parser.
-
-The TLA wiring is self-contained: ``setup_unified_builder`` (mounted in
-``CodeGenerator.__init__`` by the patch) registers the ``with tla.scope.*``
-handlers and attaches the TLA builder methods.
-"""
+"""Build a complete NPU-IR kernel and preserve the Triton launcher ABI."""
 import re
-from collections import namedtuple
-from triton.language import constexpr, str_to_ty
-from triton.compiler.code_generator import ASTFunction, get_jit_fn_file_line
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from types import SimpleNamespace
 
+from npuir import ir
+from npuir.dialects import hivm, scope as scope_ir
+from npuir.passmanager import PassManager
+from npuir.passes import builtin
+from npuir.tla import buffer_type
+from triton.language import pointer_type, str_to_ty
+from ._frontend import _Kernel, _project
 from ._options import _PIPELINE_MODE, _PRELOAD_OPTION, infer_sync_options, preload_override
-from .code_generator import TLACodeGenerator
 
 
-def _stamp_tla_mode(module):
-    """Set ``hacc.mode = "tla"`` to select the TLA backend pipeline."""
-    from triton._C.libtriton.ascend import ir as ascend_ir
+def _operations(op):
+    yield op.operation
+    for region in op.regions:
+        for block in region.blocks:
+            for child in block.operations:
+                yield from _operations(child)
 
-    builder = ascend_ir.ascendnpu_ir_builder(module.context)
-    module.set_attr("hacc.mode", builder.parse_attr('"tla"'))
+
+def build_module(fn, signature, constants, options, attrs=None):
+    constants = {name: _project(value) for name, value in constants.items()}
+    kernel = _Kernel(fn.fn, options)
+    kernel._constexprs.update(constants)
+    kernel._arguments = [name for name in fn.arg_names if name not in kernel._constexprs]
+    types = []
+    for name in kernel._arguments:
+        kind = signature[name]
+        if isinstance(kind, str):
+            kind = str_to_ty(kind, None)
+            if isinstance(kind, pointer_type):
+                kernel._pointers.add(name)
+                kind = buffer_type((None, ), _project(kind.element_ty))
+            else:
+                kind = _project(kind)
+        elif hasattr(kind, "_spec"):
+            kind = kind._spec
+        types.append(kind)
+    with ir.Context(), ir.Location.unknown():
+        module = kernel.module(types, getattr(options, "arch", None), **constants)
+        entry = next(iter(module.body.operations))
+        # Keep the specialization hints emitted by the ordinary Triton frontend.
+        argument_attrs = [{} for _ in entry.arguments]
+        for path, hints in (attrs or {}).items():
+            if len(path) != 1:
+                raise TypeError("TLA only supports top-level specialization attributes")
+            name = fn.arg_names[path[0]]
+            if name in kernel._constexprs:
+                continue
+            index = kernel._arguments.index(name) + 2
+            for attr_name, value in hints:
+                argument_attrs[index][attr_name] = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), value)
+        if attrs:
+            entry.arg_attrs = ir.ArrayAttr.get([ir.DictAttr.get(values) for values in argument_attrs])
+        return module
+
+
+def _features(module):
+    operations = tuple(_operations(module.operation))
+    names = {op.name for op in operations}
+    intra = {"hivm.hir.set_flag", "hivm.hir.wait_flag", "hivm.hir.pipe_barrier", "hivm.hir.get_buf", "hivm.hir.rls_buf"}
+    cross = {
+        "hivm.hir.sync_block", "hivm.hir.sync_block_set", "hivm.hir.sync_block_wait", "hivm.hir.sync_intra_block_set",
+        "hivm.hir.sync_intra_block_wait"
+    }
+    attributes = module.operation.attributes
+    return SimpleNamespace(
+        has_intra_core_sync=any(op.name in intra and "tla.implicit_sync" not in op.attributes for op in operations),
+        has_cross_core_sync=bool(names & cross),
+        has_unit_flag=any("unit_flag" in str(attr) and "ENABLED" in str(attr)
+                          for op in operations
+                          for attr in op.attributes),
+        has_multi_buffer=any("hivm.multi_buffer" in op.attributes for op in operations),
+        uses_pipeline=_PIPELINE_MODE in attributes,
+        pipeline_preload=bool(ir.IntegerAttr(attributes[_PIPELINE_MODE]).value)
+        if _PIPELINE_MODE in attributes else None,
+    )
 
 
 def lower_for_backend(module, options):
-    from triton._C.libtriton.ascend import ir as ascend_ir
-
-    features = ascend_ir.get_tla_kernel_features(module)
-    preload = features.pipeline_preload
-    if preload is not None and not options.compile_on_register_based:
-        raise ValueError("tla.pipeline requires a register-based Ascend target")
-    extra = options.npuir_extra_options
-    inferred = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
-    lower_ttir(module, module.context)
-    if preload and preload_override(extra) is None:
-        inferred += (f"--{_PRELOAD_OPTION}=true", )
-    return inferred + extra
+    with module.context, ir.Location.unknown():
+        features = _features(module)
+        if features.pipeline_preload is not None and not options.compile_on_register_based:
+            raise ValueError("tla.pipeline requires a register-based Ascend target")
+        extra = options.npuir_extra_options
+        flags = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
+        lower_ttir(module)
+        if features.pipeline_preload and preload_override(extra) is None:
+            flags += (f"--{_PRELOAD_OPTION}=true", )
+        return flags + extra
 
 
-def lower_ttir(module, context, output_dir=None):
-    """Lower an inlined TLA TTIR module in place and return it."""
-    from triton._C.libtriton import ir
-    from triton._C.libtriton import passes
-    from triton._C.libtriton import ascend as ascend_binding
+def _lower_barriers(module):
+    mixed = "MIX" in str(module.operation.attributes["hivm.module_core_type"])
+    for op in list(_operations(module.operation)):
+        if op.name != "hivm.hir.sync_block":
+            continue
+        vector_only = "ALL_VECTOR" in str(op.attributes["sync_block_mode"])
+        parent, core = op.parent, None
+        while parent is not None:
+            if "hivm.vector_function" in parent.attributes:
+                raise ValueError("sync_all must be outside SIMD scopes")
+            if core is None and "hivm.tcore_type" in parent.attributes:
+                core = "CUBE" in str(parent.attributes["hivm.tcore_type"])
+            parent = parent.parent
+        if core is None and not mixed:
+            core = "AIC" in str(module.operation.attributes["hivm.module_core_type"])
+        if vector_only and core:
+            raise ValueError("sync_all(False) requires a vector core")
 
-    if output_dir is not None:
-        output_dir.mkdir(parents=True, exist_ok=True)
+        def emit(cube):
+            target = hivm.TCoreType.CUBE if cube else hivm.TCoreType.VECTOR
+            src = hivm.PIPE.PIPE_FIX if cube else hivm.PIPE.PIPE_MTE3
+            dst = hivm.PIPE.PIPE_S
+            hivm.PipeBarrierOp(hivm.PIPE.PIPE_ALL)
 
-    # Mark as TLA for the backend pipeline; unconditional (TLA-only entry).
-    _stamp_tla_mode(module)
+            def event(setting, pipe, flag, mode):
+                (hivm.SyncBlockSetOp if setting else hivm.SyncBlockWaitOp)(
+                    target, pipe, dst, static_flag_id=ir.IntegerAttr.get(ir.IntegerType.get_signless(64), flag),
+                    tsync_instr_mode=hivm.SyncBlockInstrMode(mode))
 
-    if output_dir is not None:
-        (output_dir / "00_inline.mlir").write_text(str(module))
+            if vector_only or not mixed:
+                flag = 14 if vector_only else 13 if cube else 12
+                event(True, src, flag, 0)
+                event(False, src, flag, 0)
+            elif cube:
+                event(False, hivm.PIPE.PIPE_MTE3, 10, 2)
+                event(True, src, 13, 0)
+                event(False, src, 13, 0)
+                event(True, src, 11, 2)
+            else:
+                event(True, src, 10, 2)
+                event(False, hivm.PIPE.PIPE_FIX, 11, 2)
 
-    # Calls that survive inlining (e.g. explicitly noinline helpers) cannot
-    # cross the ttadapter boundary, so refuse them before conversion.
-    calls = []
-    module.walk(lambda op: calls.append(op.get_name()) if op.get_name() == "tt.call" else None)
-    if calls:
-        raise ValueError("unresolved tt.call after inlining; noinline JIT helpers cannot "
-                         "cross the ttadapter boundary")
-    pm = ir.pass_manager(context)
-    pm.enable_debug()
-    ascend_binding.passes.ttir.add_tla_to_linalg(pm)
-    passes.common.add_canonicalizer(pm)
-    pm.run(module, "module")
-    if not module.verify():
-        raise RuntimeError("tla_to_linalg produced invalid IR")
-    _infer_tla_kernel_mode(module, context)
-    ascend_binding.ir.remove_attr(module, _PIPELINE_MODE)
-    ascend_binding.ir.lower_tla_sync_all(module)
-    if output_dir is not None:
-        (output_dir / "01_linalg.mlir").write_text(str(module))
-    check_ttadapter(module)
+        with ir.InsertionPoint(op):
+            if core is None:
+                for cube in ((False, ) if vector_only else (True, False)):
+                    scope = scope_ir.ScopeOp([])
+                    scope.operation.attributes["hivm.tcore_type"] = hivm.TCoreTypeAttr.get(
+                        hivm.TCoreType.CUBE if cube else hivm.TCoreType.VECTOR)
+                    with ir.InsertionPoint(scope.regions[0].blocks.append()):
+                        emit(cube)
+                        scope_ir.ReturnOp([])
+            else:
+                emit(core)
+        op.erase()
+
+
+def lower_ttir(module, context=None, output_dir=None):
+    if not isinstance(module, ir.Module):
+        # Legacy offline callers already receive a complete func.func module.
+        if not module.verify():
+            raise ValueError("invalid TLA module")
+        return module
+    with module.context, ir.Location.unknown():
+        _lower_barriers(module)
+        for op in _operations(module.operation):
+            if "tla.implicit_sync" in op.attributes:
+                del op.attributes["tla.implicit_sync"]
+        if _PIPELINE_MODE in module.operation.attributes:
+            del module.operation.attributes[_PIPELINE_MODE]
+        PassManager.parse(f"builtin.module({builtin.canonicalize()})").run(module.operation)
+        module.operation.verify()
+        if output_dir is not None:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+            (Path(output_dir) / "01_linalg.mlir").write_text(str(module))
     return module
 
 
 def add_ttir_pipeline(pm):
-    """Resolve JIT helpers without applying generic Triton optimization."""
-    from triton._C.libtriton import passes
+    # Helpers are inlined directly by the TLA visitor.
+    pass
 
-    passes.common.add_inliner(pm)
-    passes.common.add_symbol_dce(pm)
+
+def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, attrs=None):
+    # Preserve the existing offline API for callers owning a libtriton context.
+    # The JIT entry calls build_module directly and never reparses this module.
+    result = build_module(fn, signature, constexprs, options, attrs)
+    lower_ttir(result)
+    from triton._C.libtriton import ir as native_ir, ascend
+    ascend.ir.load_tla_dialects(context)
+    with NamedTemporaryFile(suffix=".mlir", mode="w") as stream:
+        stream.write(str(result))
+        stream.flush()
+        native = native_ir.parse_mlir_module(stream.name, context)
+    native.context = context
+    return native
 
 
 def _kernel_entries(module):
@@ -110,54 +215,6 @@ def _kernel_entries(module):
     operations = []
     module.walk(operations.append)
     return [op for op in operations if op.get_name() == "func.func" and op.get_str_attr("sym_visibility") != "private"]
-
-
-def infer_func_core_type(module):
-    """Infer AIC/AIV/MIX from scopes in a single-kernel module.
-
-    The scope classes stamp ``#hivm.tcore_type<...>`` on the emitted
-    ``scope.scope`` ops (see :meth:`tla.scope.mlir_attrs`); the binding
-    exposes no generic attribute reader, so the printed module is parsed.
-    VECTOR -> AIV, CUBE -> AIC.
-    """
-    text = str(module)
-    core_types = set()
-    if "#hivm.tcore_type<CUBE>" in text:
-        core_types.add("AIC")
-    if "#hivm.tcore_type<VECTOR>" in text:
-        core_types.add("AIV")
-    if "AIC" in core_types and "AIV" in core_types:
-        return "MIX"
-    if "AIC" in core_types:
-        return "AIC"
-    if "AIV" in core_types:
-        return "AIV"
-    return None
-
-
-def _infer_tla_kernel_mode(module, context):
-    """Stamp the entry core type, launch mode and VF mode on the kernel entry."""
-    from triton._C.libtriton.ascend import ir as ascend_ir
-
-    entries = _kernel_entries(module)
-    if len(entries) != 1:
-        raise ValueError("expected exactly one public func.func kernel entry")
-    entry = entries[0]
-    core_type = infer_func_core_type(module)
-    if core_type is None:
-        return
-    builder = ascend_ir.tla_builder(context, "")
-    builder.set_op_attr(entry, "hivm.func_core_type", builder.parse_attr(f"#hivm.func_core_type<{core_type}>"))
-    builder.set_op_attr(entry, "mix_mode", builder.get_string_attr("aiv" if core_type == "AIV" else "mix"))
-    module.set_attr("hivm.module_core_type", builder.parse_attr(f"#hivm.module_core_type<{core_type}>"))
-    # MIX only when a SIMT scope exists; the binding can't read dialect-typed
-    # vf_mode, so match it on the printed scope too.
-    scopes = []
-    module.walk(scopes.append)
-    has_simt = any(op.get_name() == "scope.scope" and (
-        op.get_str_attr("vector_mode") == "simt" or "#hivm.vf_mode<SIMT>" in str(op)) for op in scopes)
-    if has_simt:
-        builder.set_op_attr(entry, "hivm.vf_mode", builder.parse_attr("#hivm.vf_mode<MIX>"))
 
 
 def check_ttadapter(module):
@@ -198,51 +255,3 @@ def check_ttadapter(module):
     for key, index in (("SyncBlockLockArgIdx", 0), ("WorkspaceArgIdx", 1)):
         if not re.search(r"\b" + key + r" = " + str(index) + r" : i64\b", header):
             raise ValueError(f"kernel entry must have {key} = {index} : i64")
-
-
-def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, attrs=None):
-    """Compile a kernel whose runtime arguments are TLA buffers or scalars.
-
-    ``signature`` maps argument names to buffer_type or scalar Triton strings.
-    ``attrs`` contains JIT specialization attributes keyed by argument path.
-    Only top-level constexpr parameters are supported by this offline entry.
-    """
-    from triton._C.libtriton.ascend import ir as ascend_ir
-    types, constants = [], {}
-    for index, name in enumerate(fn.arg_names):
-        if name in constexprs:
-            types.append(constexpr(constexprs[name]).type)
-            constants[(index, )] = constexprs[name]
-        else:
-            ty = signature[name]
-            if isinstance(ty, str):
-                ty = str_to_ty(ty, None)
-            types.append(ty)
-    prototype = ASTFunction([], types, constants, attrs if attrs is not None else {})
-    file_name, begin_line = get_jit_fn_file_line(fn)
-    proxy = namedtuple("SpecializationProxy", "constants signature")(constexprs, signature)
-    generator = TLACodeGenerator(context, prototype, gscope=fn.get_capture_scope(), function_name=fn.repr(proxy),
-                                 jit_fn=fn, is_kernel=True, file_name=file_name, begin_line=begin_line, options=options,
-                                 codegen_fns={}, module_map={}, module=module, is_gluon=False)
-    arch = getattr(options, "arch", None)
-    # Mount the TLA builder on the code generator before visiting the AST.
-    from triton.language.extra.tla.builder import setup_unified_builder
-
-    tla_builder = ascend_ir.tla_builder(context, arch or "")
-    tla_builder.set_loc(file_name, begin_line, 0)
-    setup_unified_builder(generator.builder, tla_builder)
-    generator.visit(fn.parse())
-    module = generator.module
-    module.context = context
-    # Mirror the runtime Ascend patch (backend._apply_ascend_patch) and inject
-    # #hacc.target<arch> so target-aware verifiers (e.g. FixpipeOp::verify,
-    # which rejects dst=UB / NZ2DN fixpipe unless isAscend950(moduleOp))
-    # behave like the on-device path. The arch string passes through as-is and
-    # must be a TargetDevice enum symbol (e.g. Ascend910_9589): its parse
-    # matches exactly, so family names such as "Ascend950" resolve nowhere.
-    if arch:
-        builder = ascend_ir.ascendnpu_ir_builder(context, arch)
-        module.set_attr("hacc.target", builder.parse_attr(f'#hacc.target<"{arch}">'))
-    if not module.verify():
-        raise RuntimeError("TLA module verification failed")
-    return module

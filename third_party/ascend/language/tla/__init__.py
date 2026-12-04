@@ -17,41 +17,10 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
-"""
-TLA (Triton Language for Ascend) namespace.
-
-Independent ``tla.*`` programming namespace for Ascend NPU kernels, migrated
-from the TLA repo's SIMD VF additions.  It does **not** reuse the existing
-``al``/``bl`` general interfaces (different programming paradigm).
-
-Exports: ``alloc`` (on-chip buffer),
-``fill`` (scalar fill of a contiguous UB buffer),
-explicit DMA routes, ``view`` (GM view), ``scope`` (core-mode scopes:
-``tla.scope.simd()`` / ``tla.scope.cube()``),
-``simd`` (vector-register ops), ``where`` (eager scalar/SIMD select),
-``annotate_multi_buffer``, and scalar dtypes.
-
-Scalar types share Triton's dtype protocol, so ``tla.float32`` can be passed
-directly to buffer, vector, and cast APIs.  The re-exported names map to the
-following Triton dtypes:
-
-``bfloat16`` -> ``bf16``, ``float16`` -> ``fp16``, ``float32`` -> ``fp32``,
-``int8``/``int16``/``int32``/``int64`` keep their names, and
-``uint8``/``uint16``/``uint32``/``uint64`` keep their names.  The ``dtype``
-constructor uses Triton's canonical names (for example, ``dtype("fp32")``).
-
-.. note::
-    The scalar dtype objects are re-exported unchanged from
-    :mod:`triton.language.core`; they are the same objects as
-    ``triton.language.float32`` and the other public dtype names.
-"""
-
-# Re-export Triton's scalar dtype objects unchanged.  Using the original
-# objects keeps ``tla.buffer_type``, ``tla.vector_type``, casts and ``@tla.jit``
-# interoperable with ``triton.language`` without wrappers or conversions.
-# These are dtype objects, not functions; their public spellings are the
-# Triton names above, while ``tla.dtype(...)`` accepts canonical names such as
-# ``"fp32"``.
+"""NPU-IR TLA operations with Triton's cache and launcher."""
+from importlib import import_module
+import sys
+from types import ModuleType
 from triton.language.core import (
     bfloat16,
     dtype,
@@ -65,192 +34,67 @@ from triton.language.core import (
     uint16,
     uint32,
     uint64,
+    constexpr,
+    program_id,
+    range,
+    static_assert,
+    static_range,
 )
-
-# Shared kernel control flow and compile-time values.
-from triton.language.core import constexpr, program_id, range, static_assert, static_range
-
 from ._decorator import experimental
-from .core import AddressSpace, buffer, buffer_type, vector, vector_type
-from .scope import pipeline, scope
-from .alloc import alloc
-from .fill import fill
-from .dma import (
-    L2CachePolicy,
-    AtomicKind,
-    UnitFlagMode,
-    FixpipeDMAMode,
-    FixpipeDualDstMode,
-    FixpipeSubBlock,
-    FixpipePreQuantMode,
-    FixpipePreReluMode,
-    LoadGM2UBParams,
-    LoadGM2L1Mode,
-    LoadGM2L1Params,
-    CopyL12BTParams,
-    CopyL12FBParams,
-    CopyL1ToL0Params,
-    FixpipeL0C2GMParams,
-    FixpipeL0C2L1Params,
-    FixpipeL0C2UBParams,
-    load_gm_to_ub,
-    store_ub_to_gm,
-    load_gm_to_l1,
-    load_gm_to_l1_mx_scale,
-    copy_ub_to_l1,
-    copy_l1_to_ub,
-    copy_l1_to_bt,
-    copy_l1_to_fb,
-    copy_l1_to_l0,
-    store_l0c_to_gm,
-    copy_l0c_to_ub,
-    copy_l0c_to_l1,
-    set_ctrl,
-    set_atomic,
-)
-
-from .view import view, subview, reshape
-from .scalar import load_scalar, store_scalar, select, abs, maximum, minimum, cast, max_value, cdiv, infinity, clamp
-from .aux_ops import annotate_multi_buffer, assume
-
-from . import math
-from .math import compensated_rstd, truncmod, sqrt
-from .debug import device_assert, device_print
-
-# SIMD vector-register ops.  ``simd`` is exported as a module so its ``cast``
-# (ave.hir.vextf) does not shadow unrelated top-level names.
-from . import simd
-
-# Cube-core ops (``mmad``/``mmad_mx``).
-from . import cube
-from .cube import MxFormat
-
-# Explicit pipeline / global synchronization.
-from . import sync
-from .sync import sub_block_id
-
-from .jit import TLAJITFunction as _TLAJITFunction
+from .jit import TLAJITFunction
 
 
-def jit(fn=None, **kwargs):
-    """JIT-compile a kernel with the TLA frontend.
+def _module(name):
+    module = ModuleType(f"{__name__}.{name}")
 
-    At launch, pass ``npuir_extra_options=["--mlir-print-ir-after-all"]``
-    to append raw argv entries to ``bishengir-compile``. Each list or tuple
-    element is one argument. The compiler interprets the flags and values.
-    Nonempty argument sequences specialize the compiled kernel.
-    """
+    def resolve(attribute):
+        value = getattr(import_module("npuir.tla." + ("_scope" if name == "scope" else name)), attribute)
+        setattr(module, attribute, value)
+        return value
 
-    def decorator(f):
-        return _TLAJITFunction(f, **kwargs)
+    module.__getattr__ = resolve
+    return module
 
-    return decorator(fn) if fn is not None else decorator
+
+# Keep NPU-IR optional for ordinary Triton kernels. Existing TLA module imports
+# resolve to the shared implementation when first used.
+for _name in ("cube", "dma", "scalar", "sync", "debug", "simd", "math"):
+    globals()[_name] = sys.modules[f"{__name__}.{_name}"] = _module(_name)
+
+sys.modules[f"{__name__}.scope"] = _module("scope")
+
+
+def __getattr__(name):
+    if name.startswith("_"):
+        raise AttributeError(name)
+    if name in ("buffer_type", "vector_type", "buffer", "vector"):
+        source = import_module(__name__ + ".core")
+    else:
+        source = import_module("npuir.tla")
+    value = getattr(source, name)
+    globals()[name] = value
+    return value
+
+
+def jit(fn=None, **options):
+
+    def decorate(function):
+        return TLAJITFunction(function, **options)
+
+    return decorate(fn) if fn is not None else decorate
 
 
 __all__ = [
-    # scalar dtypes (shared with triton.language)
-    "bfloat16",
-    "dtype",
-    "float16",
-    "float32",
-    "int8",
-    "int16",
-    "int32",
-    "int64",
-    "uint8",
-    "uint16",
-    "uint32",
-    "uint64",
-    "constexpr",
-    "program_id",
-    "range",
-    "static_assert",
-    "static_range",
-    "AddressSpace",
-    "L2CachePolicy",
-    "AtomicKind",
-    "UnitFlagMode",
-    "FixpipeDMAMode",
-    "FixpipeDualDstMode",
-    "FixpipeSubBlock",
-    "FixpipePreQuantMode",
-    "FixpipePreReluMode",
-    "LoadGM2UBParams",
-    "LoadGM2L1Mode",
-    "LoadGM2L1Params",
-    "CopyL12BTParams",
-    "CopyL12FBParams",
-    "CopyL1ToL0Params",
-    "FixpipeL0C2GMParams",
-    "FixpipeL0C2L1Params",
-    "FixpipeL0C2UBParams",
-    "load_gm_to_ub",
-    "store_ub_to_gm",
-    "load_gm_to_l1",
-    "load_gm_to_l1_mx_scale",
-    "copy_ub_to_l1",
-    "copy_l1_to_ub",
-    "copy_l1_to_bt",
-    "copy_l1_to_fb",
-    "copy_l1_to_l0",
-    "store_l0c_to_gm",
-    "copy_l0c_to_ub",
-    "copy_l0c_to_l1",
-    "set_ctrl",
-    "set_atomic",
-    "buffer",
-    "buffer_type",
-    "vector",
-    "vector_type",
-
-    # buffer alloc / view
-    "alloc",
-    "fill",
-    "view",
-    "subview",
-    "reshape",
-
-    # scalar expressions
-    "load_scalar",
-    "store_scalar",
-    "select",
-    "abs",
-    "maximum",
-    "minimum",
-    "cast",
-    "max_value",
-    "cdiv",
-    "infinity",
-    "clamp",
-
-    # core-mode scopes (scope.simd / scope.cube)
-    "scope",
-    "pipeline",
-
-    # math helpers / diagnostics
-    "math",
-    "compensated_rstd",
-    "truncmod",
-    "sqrt",
-    "device_assert",
-    "device_print",
-
-    # aux ops
-    "annotate_multi_buffer",
-    "assume",
-
-    # simd ops
-    "simd",
-
-    # cube ops
-    "cube",
-    "MxFormat",
-
-    # explicit synchronization
-    "sync",
-    "sub_block_id",
-
-    # decorators
-    "jit",
-    "experimental",
+    'bfloat16', 'dtype', 'float16', 'float32', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64',
+    'constexpr', 'program_id', 'range', 'static_assert', 'static_range', 'AddressSpace', 'L2CachePolicy', 'AtomicKind',
+    'UnitFlagMode', 'FixpipeDMAMode', 'FixpipeDualDstMode', 'FixpipeSubBlock', 'FixpipePreQuantMode',
+    'FixpipePreReluMode', 'LoadGM2UBParams', 'LoadGM2L1Mode', 'LoadGM2L1Params', 'CopyL12BTParams', 'CopyL1ToL0Params',
+    'FixpipeL0C2GMParams', 'FixpipeL0C2L1Params', 'FixpipeL0C2UBParams', 'load_gm_to_ub', 'store_ub_to_gm',
+    'load_gm_to_l1', 'load_gm_to_l1_mx_scale', 'copy_ub_to_l1', 'copy_l1_to_ub', 'copy_l1_to_bt', 'copy_l1_to_l0',
+    'store_l0c_to_gm', 'copy_l0c_to_ub', 'copy_l0c_to_l1', 'set_ctrl', 'set_atomic', 'buffer', 'buffer_type', 'vector',
+    'vector_type', 'alloc', 'fill', 'view', 'subview', 'reshape', 'load_scalar', 'store_scalar', 'select', 'abs',
+    'maximum', 'minimum', 'cast', 'max_value', 'cdiv', 'infinity', 'clamp', 'scope', 'pipeline', 'math',
+    'compensated_rstd', 'truncmod', 'sqrt', 'device_assert', 'device_print', 'annotate_multi_buffer', 'assume', 'simd',
+    'cube', 'MxFormat', 'sync', 'sub_block_id', 'jit', 'experimental', 'Scalar', 'Buffer', 'Vector', 'load', 'dma',
+    'scalar', 'debug'
 ]
