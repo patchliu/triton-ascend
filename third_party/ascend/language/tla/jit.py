@@ -34,12 +34,22 @@ class TLASTSource(ASTSource):
         return {"_frontend_kind": "tla"}
 
     def hash(self):
-        return sha256(f"tla:{super().hash()}".encode()).hexdigest()
+        from ._npuir import cache_key
+
+        return sha256(f"tla:shared-ast-v1:{cache_key()}:{super().hash()}".encode()).hexdigest()
 
     def make_ir(self, target, options, codegen_fns, module_map, context):
-        from triton.language.extra.tla.compiler import ast_to_ttir
+        from ._npuir import frontend, Unsupported
+        from .compiler import ast_to_ttir
 
         constexprs = {self.fn.arg_names[i[0]]: value for i, value in self.constants.items()}
+        shared = frontend()
+        if shared is not None:
+            try:
+                return shared.build_module(self.fn, self.signature, constexprs, options, self.attrs)
+            except Unsupported:
+                # Only a known capability gap selects the original whole kernel.
+                pass
         return ast_to_ttir(self.fn, self.signature, constexprs, context=context, options=options, attrs=self.attrs)
 
 
