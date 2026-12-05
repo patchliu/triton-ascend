@@ -17,78 +17,30 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""
-SIMD vector-register primitives for the engram_fused_weight decode chains.
+"""SIMD vector-register operations backed by the AVE dialect.
 
-SIMD primitives use AVE dialect ops (``ave.hir.*``) built through
-``tla_builder.cc`` bindings. Some interfaces compose multiple AVE ops:
+The kernel frontend selects the NPU-IR provider or the native implementation. Call these operations inside ``tla.scope.simd``.
 
-============================  ==========================================
-API                           AVE op
-============================  ==========================================
-``vlds``                      ``ave.hir.vload``
-``vsts``                      ``ave.hir.masked_store``
-``pld`` / ``pst``              i1 load/store with explicit predicate density
-``vgather`` / ``vld``          ``ave.hir.vgather`` (16/32-bit elements)
-``vunpack``                   ``ave.hir.vextui`` / ``ave.hir.vextsi``
-``vextf``                     ``ave.hir.vextf``
-``vintlv``                    ``ave.hir.vintlv``
-``vbitcast``                  ``vector.bitcast``
-``vmul``                      ``ave.hir.vmul`` (optional mask/mode)
-``vdiv``                      ``ave.hir.vdiv`` (``cast`` selects signedness)
-``vmax`` / ``vmin``           ``ave.hir.vmax``/``vmin``, ``vumax``/``vumin`` if unsigned
-``vmaxs``                     ``ave.hir.vmaxs`` / ``ave.hir.vumaxs``
-``vexp``                      ``ave.hir.vexp``
-``vabs`` / ``vneg``           ``ave.hir.vabs`` / ``ave.hir.vneg``
-``vnot`` / ``vrelu``          ``ave.hir.vnot`` / ``ave.hir.vrelu``
-``vsqrt``                     ``ave.hir.vsqrt``
-``vabsdif`` / ``vexpdif``     ``ave.hir.vabs_diff`` / ``ave.hir.vexpdif``
-``vdup`` / ``vdups``          ``ave.hir.broadcast`` (masked ``vdups``)
-``vdupv``                     ``ave.hir.vector_broadcast`` (lowest/highest lane)
-``ppack`` / ``punpack``        ``ave.hir.preg.pack`` / ``ave.hir.preg.unpack``
-``pintlv`` / ``pdintlv``       ``ave.hir.preg.interleave`` / ``ave.hir.preg.deinterleave``
-``vselr``                     ``ave.hir.vselr`` (bitwise register gather)
-``vcgadd/max/min``            ``ave.hir.group_reduction`` (Ascend950 only)
-============================  ==========================================
+Registers normally span 2048 bits; i64/u64 registers span 4096 bits. Vector
+arithmetic requires matching input dtypes and lane counts, without implicit
+broadcasting or conversion. Operation-specific dtype and shape restrictions
+are documented below.
 
-Element-type support is per op (``_OP_ELEM_SUPPORT``) because the AVE
-lowering -- not the name -- decides: ``vexp`` is f16/f32 only, scalar
-``vdup``/``vdups`` are 8/16/32-bit only (the 64-bit scalar wrapper drops the
-predicate), ``vdupv`` additionally has a real 64-lane i64/u64 form, and
-``vmaxs`` has no bf16/f8 scalar slot.  ``mode`` accepts both
-``MODE.ZEROING`` and ``MODE.MERGING``.  For the accumulate/predicate family
-(``vand``/``vmuls``/``vmula``/``vmadd``/``vaxpy``/``vln``) ``MERGING``
-selects the op's own first vector operand for the inactive lanes with
-``ave.hir.vsel`` -- for the accumulate ops that operand is ``acc``, which is
-exactly CANN's dst-preserving predicate (CANN itself lowers merging to a vsel
-against the destination on its V920 software-merge path).  ``vcvt`` has no
-same-typed operand and rejects ``MODE.MERGING``.  ``vgather``/``vld`` and
-``vunpack`` produce zero inactive results with either mode; their docstrings
-describe memory-access and output-mask semantics. The other register ops
-forward ``MERGING`` to the TLA C++ builder (``tla_builder.cc``
-``applySimdMode``), whose legacy merge source is a same-typed ``+0`` SSA
-vector: both modes read inactive lanes as zero there; use an explicit
-``vsel(mask, op(...), old_value)`` when inactive lanes must keep their
-previous value.  The 16/32-bit unsigned integer division software sequence
-does not itself guarantee zero inactive lanes, so ``ZEROING`` appends a
-masked select when a caller mask is supplied; ``MERGING``'s builder-side
-select covers the same case, so the two select paths never stack.
-``precision`` accepts the hardware-SFU tier (``None`` / ``PRECISION.FTZ_TRUE``)
-and, for **f32 vdiv only**, the precise tiers (``PRECISION.EXACT`` /
-``PRECISION.VDIV_0ULP_FTZ_TRUE``), which map onto ``ave.hir.vdivfhp``.  Plain
-strings are not accepted.  ``vexp``'s FTZ-false software tier has no AVE
-lowering, so it is not exposed as a ``PRECISION`` member.
+An optional ``mask`` is an i1 predicate with one lane per data lane (or per
+result lane for conversions). ``None`` enables every lane. Predicated operations
+accept ``MODE.ZEROING`` by default. Ordinary ``MODE.MERGING`` compatibility
+uses a same-typed zero merge source, so inactive lanes remain zero rather than
+preserving a destination. ``vand``, ``vmuls``, ``vmula``, ``vmadd``, ``vaxpy``
+and ``vln`` instead merge their first vector operand (the accumulator when
+present). Gather operations return zero inactive lanes in both modes. Use
+``vsel(mask, result, old_value)`` for explicit destination preservation.
+Reductions and ``vcvt`` have their own merging restrictions.
 
-The two supported decode chains (see ``TileKernels``
-``quant/cast_back_asc.py`` / ``engram/engram_fused_weight_asc.py``):
-
-- BF16: ``vlds(dist='UNPK_B16')`` -> ``vextf(f32, part='part_even')`` -> ``vmul``
-- FP8 E4M3FN: ``vlds(dist='UNPK4_B8', elem=fp8e4nv)`` -> ``vextf(f32)`` -> ``vmul``
-- store: ``vsts(..., dist='NORM_B32')``
-
-Most full registers span 2048 bits; i64/u64 use 4096 bits. Conversion
-result shapes follow their AVE operation contracts.  Dist/part/
-pp/pge strings are validated by :mod:`simd_semantic`.
+``precision`` accepts the SFU tier (``None`` / ``PRECISION.FTZ_TRUE``) and,
+for f32 ``vdiv``, the precise ``EXACT`` / ``VDIV_0ULP_FTZ_TRUE`` tiers.
+Plain precision strings and the unimplemented vexp FTZ-false tier are rejected.
+Memory operations document their bounds, alignment, distribution and fencing
+requirements separately; register predication does not supply synchronization.
 """
 
 from __future__ import annotations
@@ -1222,16 +1174,13 @@ def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None)
 
 @builtin
 def vextf(src, target_dtype, mask=None, part="part_even", _semantic=None) -> vector:
-    """
-    Widening float conversion (``ave.hir.vextf``), e.g. bf16/f8e4m3fn -> f32.
+    """Widening float conversion (``ave.hir.vextf``), e.g. bf16/f8e4m3fn -> f32.
 
     The result is a full F32 register: ``2048 // 32 == 64`` lanes.  The ``part``
     selector (``part_even``/``part_odd``) picks which half/quarter of the
     source register the intrinsic reads; it does not change the result width.
 
-    :param src: source vector register
     :param target_dtype: destination element dtype (f32 for the decode chains)
-    :param mask: predicate vector; defaults to an all-true mask of result width
     :param part: ``part_even`` / ``part_odd`` sub-register selector
     """
     _require_vector(src, "src")
@@ -1329,26 +1278,13 @@ def _binary_op(op, kind, lhs, rhs, _semantic, mask=None, mode=MODE.ZEROING):
 
 @builtin
 def vmul(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector multiply (``ave.hir.vmul``).
+    """Elementwise vector multiply (``ave.hir.vmul``).
 
     Each active lane computes ``lhs * rhs``.  Both operands must have the same
     dtype and lane count.  No broadcasting or implicit dtype conversion is
     performed.
 
-    :param lhs: First vector register.
-    :type lhs: tla.vector
-    :param rhs: Second vector register with the same dtype and lane count as
-        ``lhs``.
-    :type rhs: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode, ``MODE.ZEROING`` (default) or
-        ``MODE.MERGING``.
-    :type mode: tla.simd.MODE
     :return: Product vector with the same dtype and lane count as the inputs.
-    :rtype: tla.vector
 
     Supported element types in the current AVE regbase lowering are
     f16/bf16/f32, i8/i16/i32 and u8/u16/u32.  Integer results wrap modulo the
@@ -1364,15 +1300,7 @@ def vmul(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
 
 @builtin
 def vadd(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector add (``ave.hir.vadd``).
-
-    :param src0: first vector register
-    :param src1: second vector register (same type as ``src0``)
-    :param mask: predicate register; defaults to an all-true mask
-    :param mode: ``MODE.ZEROING`` (default) or ``MODE.MERGING``.  MERGING
-        materializes a same-typed ``+0`` merge source and selects it for the
-        inactive lanes; it does not preserve ``src0``.
+    """Elementwise vector add (``ave.hir.vadd``).
     """
     return _masked_binary("add", src0, src1, mask, mode, _semantic)
 
@@ -1413,13 +1341,9 @@ def _scalar_handle(src, scalar, _semantic):
 
 @builtin
 def vadds(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector-scalar add (``ave.hir.vadds``).
+    """Elementwise vector-scalar add (``ave.hir.vadds``).
 
-    :param src: source vector register
     :param scalar: Python scalar or rank-0 tensor of the register's dtype
-    :param mask: predicate register; defaults to an all-true mask
-    :param mode: ``MODE.ZEROING`` (default) or ``MODE.MERGING``
     """
     _require_vector(src, "src")
     lanes = src.type.lanes
@@ -1449,24 +1373,11 @@ def _check_shift_scalar(scalar):
 
 @builtin
 def vshl(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector left shift (``ave.hir.vshl``).
+    """Elementwise vector left shift (``ave.hir.vshl``).
 
     Each lane computes ``src0 << src1`` under the predicate.
 
-    :param src0: Value vector register.
-    :type src0: tla.vector
-    :param src1: Shift-amount vector register with the same dtype and lane
-        count as ``src0``.
-    :type src1: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode, ``MODE.ZEROING`` (default) or
-        ``MODE.MERGING``.
-    :type mode: tla.simd.MODE
     :return: Shifted vector with the same dtype and lane count as ``src0``.
-    :rtype: tla.vector
 
     Supported element types: i8/i16/i32 and u8/u16/u32.  The AVE shift
     lowering has no i64 path and CCE has no i64 vector-shift overload.
@@ -1490,26 +1401,13 @@ def vshl(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = M
 
 @builtin
 def vshr(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector right shift (``ave.hir.vshr``).
+    """Elementwise vector right shift (``ave.hir.vshr``).
 
     Each lane computes ``src0 >> src1`` under the predicate.  The AVE
     ``sign`` operand selects arithmetic (signed) or logical (unsigned) right
     shift from the frontend dtype.
 
-    :param src0: Value vector register.
-    :type src0: tla.vector
-    :param src1: Shift-amount vector register with the same dtype and lane
-        count as ``src0``.
-    :type src1: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode, ``MODE.ZEROING`` (default) or
-        ``MODE.MERGING``.
-    :type mode: tla.simd.MODE
     :return: Shifted vector with the same dtype and lane count as ``src0``.
-    :rtype: tla.vector
 
     Supported element types: i8/i16/i32 and u8/u16/u32.  The AVE shift
     lowering has no i64 path and CCE has no i64 vector-shift overload.
@@ -1533,24 +1431,14 @@ def vshr(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = M
 
 @builtin
 def vshls(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise left shift by a scalar amount (``ave.hir.vshls``).
+    """Elementwise left shift by a scalar amount (``ave.hir.vshls``).
 
     Each lane computes ``src << scalar`` under the predicate.
 
-    :param src: Value vector register.
-    :type src: tla.vector
     :param scalar: Shift amount as a Python/``tl.constexpr`` integer or a
         scalar tensor.  The value is materialized at the vector element type.
     :type scalar: int, tl.constexpr, or scalar tl.tensor
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode, ``MODE.ZEROING`` (default) or
-        ``MODE.MERGING``.
-    :type mode: tla.simd.MODE
     :return: Shifted vector with the same dtype and lane count as ``src``.
-    :rtype: tla.vector
 
     Supported element types: i8/i16/i32 and u8/u16/u32.  Compile-time scalar
     values must fit the CCE int16 shift slot; runtime scalar tensors are not
@@ -1597,22 +1485,15 @@ def _shift_scalar(kind, src, scalar, mask, mode, _semantic):
 
 @builtin
 def vlrelu(src: vector, alpha, mask: vector = None, _semantic=None) -> vector:
-    """
-    Leaky ReLU with a scalar slope (``ave.hir.vlrelus``).
+    """Leaky ReLU with a scalar slope (``ave.hir.vlrelus``).
 
     Computes ``dst = src >= 0 ? src : alpha * src`` under the predicate.
 
-    :param src: Value vector register.
-    :type src: tla.vector
     :param alpha: Slope for negative lanes, as a Python/``tl.constexpr``
         number or a scalar tensor.  It is materialized at the vector element
         type.
     :type alpha: int, float, tl.constexpr, or scalar tl.tensor
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
     :return: Vector with the same dtype and lane count as ``src``.
-    :rtype: tla.vector
 
     Only f16/f32 are supported.  Inactive lanes use zeroing predication.
     """
@@ -1629,21 +1510,13 @@ def vlrelu(src: vector, alpha, mask: vector = None, _semantic=None) -> vector:
 
 @builtin
 def vprelu(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vector:
-    """
-    Parametric ReLU with per-lane slopes (``ave.hir.vprelu``).
+    """Parametric ReLU with per-lane slopes (``ave.hir.vprelu``).
 
     Computes ``dst = src0 >= 0 ? src0 : src1 * src0`` under the predicate.
 
-    :param src0: Value vector register.
-    :type src0: tla.vector
     :param src1: Per-lane slope vector with the same dtype and lane count as
         ``src0``.
-    :type src1: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
     :return: Vector with the same dtype and lane count as ``src0``.
-    :rtype: tla.vector
 
     Only f16/f32 are supported.  Inactive lanes use zeroing predication.
     """
@@ -1773,7 +1646,6 @@ def vcpadd(src: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, 
     :param mode: only ``MODE.ZEROING`` is supported; ``MODE.MERGING`` is
         rejected.  Compose ``tla.simd.vsel`` explicitly to keep values.
     :return: pair sums in the lower half; the upper half is zero
-    :rtype: tla.vector
     """
     _require_vector(src, "src")
     tag = _elem_tag(src.dtype)
@@ -1806,7 +1678,6 @@ def vsqz(src: vector, mask: vector, mode: tl.constexpr = SQUEEZE_STORE.STORED, _
         zeroing/merging write mode; both values leave the unused tail lanes
         zero, so the compacted result is identical.
     :return: compacted active values followed by zeros
-    :rtype: tla.vector
     """
     _require_vector(src, "src")
     tag = _elem_tag(src.dtype)
@@ -1833,7 +1704,6 @@ def vusqz(mask: vector, dtype="u32", _semantic=None) -> vector:
     :param mask: required predicate with one lane per result element
     :param dtype: result element dtype; signed or unsigned 8/16/32-bit integer
     :return: exclusive prefix counts; signed results use the same bit pattern
-    :rtype: tla.vector
     """
     tag, dtype = _resolve_element_dtype(dtype)
     if tag not in ("i8", "i16", "i32"):
@@ -1846,8 +1716,7 @@ def vusqz(mask: vector, dtype="u32", _semantic=None) -> vector:
 
 @builtin
 def vsubc(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> tuple[vector, vector]:
-    """
-    Vector subtract with borrow-out (``vsubc``) for i32/u32 registers.
+    """Vector subtract with borrow-out (``vsubc``) for i32/u32 registers.
 
     Returns ``(diff, borrow)`` where ``diff = src0 - src1`` (modulo 2**32) and
     ``borrow`` is an i1 mask holding the two's-complement borrow-out of each
@@ -1860,12 +1729,9 @@ def vsubc(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> tu
     borrow.
 
     :param src0: Minuend vector register.
-    :type src0: tla.vector
     :param src1: Subtrahend vector register with the same dtype.
-    :type src1: tla.vector
     :param mask: Optional predicate with one ``i1`` lane per data lane.
         ``None`` means an all-true mask.
-    :type mask: tla.vector or None
     :return: ``(diff, borrow)`` vector pair; ``borrow`` is an i1 mask.
     :rtype: tuple[tla.vector, tla.vector]
     """
@@ -1888,8 +1754,7 @@ def vsubc(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> tu
 
 @builtin
 def vdiv(src0, src1, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> vector:
-    """
-    Elementwise vector divide (``ave.hir.vdiv``).
+    """Elementwise vector divide (``ave.hir.vdiv``).
 
     Unsigned integer operands select the unsigned library form through the
     op's ``cast`` attribute (``cast = #hivm.cast<cast_unsigned>``); signed and
@@ -1898,11 +1763,6 @@ def vdiv(src0, src1, mask=None, mode=MODE.ZEROING, precision=None, _semantic=Non
     :param src0: dividend vector register
     :param src1: divisor vector register, same type as ``src0``
     :param mask: predicate vector; defaults to an all-true ``pge <ALL>`` mask
-    :param mode: ``MODE.ZEROING`` emits the bare masked AVE op;
-        ``MODE.MERGING`` emits the same op plus an ``ave.hir.vsel`` that
-        merges a same-typed ``+0`` SSA vector into the inactive lanes.
-        MERGING is not CANN's native dst-preserving predicate and does not keep
-        the old dst/``src0`` lanes (see :class:`MODE`)
     :param precision: ``None`` or ``PRECISION.FTZ_TRUE`` keep the hardware SFU
         instruction.  ``PRECISION.EXACT`` / ``PRECISION.VDIV_0ULP_FTZ_TRUE``
         select the real high-precision AVE op (``ave.hir.vdivfhp``, VFDivFHPOp),
@@ -1983,18 +1843,11 @@ def _minmax(op, signed_kind, unsigned_kind, src0, src1, mask, mode, _semantic):
 
 @builtin
 def vmax(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector maximum (``ave.hir.vmax``).
+    """Elementwise vector maximum (``ave.hir.vmax``).
 
     Floating point and signed integers use ``ave.hir.vmax``; unsigned integers
     use ``ave.hir.vumax`` so the comparison is not silently signed.
 
-    :param mask: predicate vector; defaults to an all-true mask
-    :param mode: ``MODE.ZEROING`` emits the bare masked AVE op;
-        ``MODE.MERGING`` emits the same op plus an ``ave.hir.vsel`` that
-        merges a same-typed ``+0`` SSA vector into the inactive lanes.
-        MERGING is not CANN's native dst-preserving predicate and does not keep
-        the old dst/``src0`` lanes (see :class:`MODE`)
     Inactive lanes are ``+0`` for both modes: ZEROING relies on the masked AVE
     op, MERGING explicitly selects a ``+0`` merge source in the C++ builder.
     Supported element types: f16/bf16/f32/i8/i16/i32/i64 (u8/u16/u32/u64).
@@ -2004,18 +1857,11 @@ def vmax(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
 
 @builtin
 def vmin(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector minimum (``ave.hir.vmin``).
+    """Elementwise vector minimum (``ave.hir.vmin``).
 
     Floating point and signed integers use ``ave.hir.vmin``; unsigned integers
     use ``ave.hir.vumin``.
 
-    :param mask: predicate vector; defaults to an all-true mask
-    :param mode: ``MODE.ZEROING`` emits the bare masked AVE op;
-        ``MODE.MERGING`` emits the same op plus an ``ave.hir.vsel`` that
-        merges a same-typed ``+0`` SSA vector into the inactive lanes.
-        MERGING is not CANN's native dst-preserving predicate and does not keep
-        the old dst/``src0`` lanes (see :class:`MODE`)
     Inactive lanes are ``+0`` for both modes: ZEROING relies on the masked AVE
     op, MERGING explicitly selects a ``+0`` merge source in the C++ builder.
     Supported element types: f16/bf16/f32/i8/i16/i32/i64 (u8/u16/u32/u64).
@@ -2025,8 +1871,7 @@ def vmin(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
 
 @builtin
 def vmaxs(src0, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Vector-vs-scalar maximum (``ave.hir.vmaxs`` / ``ave.hir.vumaxs``).
+    """Vector-vs-scalar maximum (``ave.hir.vmaxs`` / ``ave.hir.vumaxs``).
 
     The scalar operand must have exactly the vector's element type; it is
     either a constexpr number or a same-typed scalar tensor.  Constexpr
@@ -2037,7 +1882,6 @@ def vmaxs(src0, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     ``ValueError``).
 
     :param scalar: constexpr number or scalar tensor, element type of ``src0``
-    :param mask: predicate vector; defaults to an all-true mask
     :param mode: ``MODE.ZEROING`` emits the bare masked AVE op;
         ``MODE.MERGING`` appends ``vsel(mask, result, src0)`` so inactive
         lanes retain their original ``src0`` values. ZEROING leaves inactive
@@ -2071,15 +1915,8 @@ def vmaxs(src0, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
 
 @builtin
 def vexp(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> vector:
-    """
-    Elementwise natural exponential (``ave.hir.vexp``).
+    """Elementwise natural exponential (``ave.hir.vexp``).
 
-    :param mask: predicate vector; defaults to an all-true mask
-    :param mode: ``MODE.ZEROING`` emits the bare masked AVE op;
-        ``MODE.MERGING`` emits the same op plus an ``ave.hir.vsel`` that
-        merges a same-typed ``+0`` SSA vector into the inactive lanes.
-        MERGING is not CANN's native dst-preserving predicate and does not keep
-        the old dst/``src0`` lanes (see :class:`MODE`)
     :param precision: ``None`` / ``PRECISION.FTZ_TRUE`` keep the hardware SFU
         instruction; any other member is rejected.  TileLang's FTZ-false tier
         (``vexp_1ulp_ftz_false``, ``exp(x/2)**2`` with a boundary select) has no
@@ -2102,8 +1939,7 @@ def vexp(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> v
 
 @builtin
 def vdup(scalar, dtype, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Masked scalar broadcast: broadcast ``scalar`` to a full register
+    """Masked scalar broadcast: broadcast ``scalar`` to a full register
     (``ave.hir.broadcast``, the masked ``vdups`` form).
 
     Register width is ``2048 // elem_bits`` lanes for the supported
@@ -2115,11 +1951,6 @@ def vdup(scalar, dtype, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
         accepted by :func:`_resolve_element_dtype` (canonical Triton names and
         the TLA ``i8``/``i32``/``f16``/``u32`` short spellings)
     :param mask: predicate vector; defaults to an all-true mask of ``lanes``
-    :param mode: ``MODE.ZEROING`` emits the bare masked AVE op;
-        ``MODE.MERGING`` emits the same op plus an ``ave.hir.vsel`` that
-        merges a same-typed ``+0`` SSA vector into the inactive lanes.
-        MERGING is not CANN's native dst-preserving predicate and does not keep
-        the old dst/``src0`` lanes (see :class:`MODE`)
     Inactive lanes are ``+0`` for both modes: ZEROING relies on the masked AVE
     op, MERGING explicitly selects a ``+0`` merge source in the C++ builder.
     Supported element types: i8/i16/i32/bf16/f16/f32/fp8e4nv (u8/u16/u32).
@@ -2157,13 +1988,8 @@ def vdupv(src, mask=None, pos=POS.LOWEST, mode=MODE.ZEROING, _semantic=None) -> 
     (``vdup.z``), ``pos=POS.HIGHEST`` selects the last lane (``vdupm.z``).
     This is a single-lane broadcast, not a half-register copy.
 
-    :param src: source vector register
     :param mask: predicate vector; defaults to an all-true mask of ``src`` lanes
     :param pos: ``POS.LOWEST`` / ``POS.HIGHEST``
-    :param mode: ``MODE.ZEROING`` emits the bare masked broadcast;
-        ``MODE.MERGING`` emits it plus an ``ave.hir.vsel`` that merges a
-        same-typed ``+0`` SSA vector into the inactive lanes.  MERGING is not
-        CANN's native dst-preserving predicate (see :class:`MODE`)
     Supported element types: the same set as :func:`vdup` plus i64/u64.
     Unlike the masked scalar ``vdups`` path (whose 64-bit wrapper drops the
     predicate), ``vector_broadcast`` has a real 64-lane library entry
@@ -2185,26 +2011,13 @@ def vdupv(src, mask=None, pos=POS.LOWEST, mode=MODE.ZEROING, _semantic=None) -> 
 
 @builtin
 def vxor(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise bitwise XOR (``ave.hir.vxor``).
+    """Elementwise bitwise XOR (``ave.hir.vxor``).
 
     Each active lane computes ``lhs ^ rhs`` on the raw element bit pattern.
     Both operands must have the same dtype and lane count.  No broadcasting
     or implicit dtype conversion is performed.
 
-    :param lhs: First vector register.
-    :type lhs: tla.vector
-    :param rhs: Second vector register with the same dtype and lane count as
-        ``lhs``.
-    :type rhs: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode, ``MODE.ZEROING`` (default) or
-        ``MODE.MERGING``.
-    :type mode: tla.simd.MODE
     :return: XOR result with the same dtype and lane count as the inputs.
-    :rtype: tla.vector
 
     Supported element types in the current AVE regbase lowering are
     f16/bf16/f32, i8/i16/i32 and u8/u16/u32.  Floating-point operands are
@@ -2219,27 +2032,17 @@ def vxor(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
 
 @builtin
 def vsub(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector subtract (``ave.hir.vsub``).
+    """Elementwise vector subtract (``ave.hir.vsub``).
 
     Each active lane computes ``lhs - rhs``.  Both operands must have the same
     dtype and lane count.  No broadcasting or implicit dtype conversion is
     performed.
 
     :param lhs: Minuend vector register.
-    :type lhs: tla.vector
     :param rhs: Subtrahend vector register with the same dtype and lane count
         as ``lhs``.
-    :type rhs: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode, ``MODE.ZEROING`` (default) or
-        ``MODE.MERGING``.
-    :type mode: tla.simd.MODE
     :return: Difference vector with the same dtype and lane count as the
         inputs.
-    :rtype: tla.vector
 
     Supported element types in the current AVE regbase lowering are
     f16/bf16/f32, i8/i16/i32 and u8/u16/u32.  Integer results wrap modulo the
@@ -2266,19 +2069,8 @@ def vabsdif(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     intrinsics, but they are not wired into the current TLA lowering.
 
     :param lhs: Minuend vector register.
-    :type lhs: tla.vector
     :param rhs: Subtrahend vector register with the same dtype and lane count.
-    :type rhs: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane.
-        ``None`` means an all-true ``pge <ALL>`` mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode.  ``MODE.ZEROING`` emits the bare masked
-        AVE op; ``MODE.MERGING`` emits the same op plus a same-typed ``+0``
-        merge source selected by ``ave.hir.vsel``.  ``MERGING`` does not
-        preserve previous destination lanes.
-    :type mode: tla.simd.MODE
     :return: Vector with the same dtype and lane count as the inputs.
-    :rtype: tla.vector
     """
     return _binary_op("vabsdif", "absdiff", lhs, rhs, _semantic, mask=mask, mode=mode)
 
@@ -2296,20 +2088,8 @@ def vexpdif(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     is not part of the current stable test contract.  f32 uses 64 lanes;
     f16, when used, uses 128 lanes.
 
-    :param lhs: First vector register.
-    :type lhs: tla.vector
     :param rhs: Second vector register with the same dtype and lane count.
-    :type rhs: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane.
-        ``None`` means an all-true ``pge <ALL>`` mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode.  ``MODE.ZEROING`` emits the bare masked
-        AVE op; ``MODE.MERGING`` emits the same op plus a same-typed ``+0``
-        merge source selected by ``ave.hir.vsel``.  ``MERGING`` does not
-        preserve previous destination lanes.
-    :type mode: tla.simd.MODE
     :return: Vector with the same dtype and lane count as the inputs.
-    :rtype: tla.vector
 
     .. note::
         ``vexpdif`` is the fused ``exp(lhs - rhs)`` instruction.  Do not
@@ -2321,26 +2101,13 @@ def vexpdif(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
 
 @builtin
 def vor(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise bitwise OR (``ave.hir.vor``).
+    """Elementwise bitwise OR (``ave.hir.vor``).
 
     Each active lane computes ``lhs | rhs`` on the raw element bit pattern.
     Both operands must have the same dtype and lane count.  No broadcasting
     or implicit dtype conversion is performed.
 
-    :param lhs: First vector register.
-    :type lhs: tla.vector
-    :param rhs: Second vector register with the same dtype and lane count as
-        ``lhs``.
-    :type rhs: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode, ``MODE.ZEROING`` (default) or
-        ``MODE.MERGING``.
-    :type mode: tla.simd.MODE
     :return: OR result with the same dtype and lane count as the inputs.
-    :rtype: tla.vector
 
     Supported element types in the current AVE regbase lowering are
     f16/bf16/f32, i8/i16/i32 and u8/u16/u32.  Floating-point operands are
@@ -2355,12 +2122,8 @@ def vor(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
 
 @builtin
 def vand(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise bitwise AND (``ave.hir.vand``).
+    """Elementwise bitwise AND (``ave.hir.vand``).
 
-    :param src0: first vector register
-    :param src1: second vector register (same type as ``src0``)
-    :param mask: predicate register; defaults to an all-true mask
     :param mode: ``MODE.ZEROING`` (default) zeroes the inactive lanes;
         ``MODE.MERGING`` keeps ``src0`` there (see :class:`MODE`)
     """
@@ -2371,12 +2134,9 @@ def vand(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = M
 
 @builtin
 def vmuls(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise vector-scalar multiply (``ave.hir.vmuls``).
+    """Elementwise vector-scalar multiply (``ave.hir.vmuls``).
 
-    :param src: source vector register
     :param scalar: Python scalar or rank-0 tensor of the register's dtype
-    :param mask: predicate register; defaults to an all-true mask
     :param mode: ``MODE.ZEROING`` (default) zeroes the inactive lanes;
         ``MODE.MERGING`` keeps ``src`` there (see :class:`MODE`)
     """
@@ -2392,13 +2152,11 @@ def vmuls(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZE
 @builtin
 def vmula(acc: vector, src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING,
           _semantic=None) -> vector:
-    """
-    Vector multiply-accumulate (``ave.hir.vmula``): ``acc + src0 * src1``.
+    """Vector multiply-accumulate (``ave.hir.vmula``): ``acc + src0 * src1``.
 
     :param acc: accumulator vector register
     :param src0: first product operand
     :param src1: second product operand (same type as ``acc``)
-    :param mask: predicate register; defaults to an all-true mask
     :param mode: ``MODE.ZEROING`` (default) zeroes the inactive lanes;
         ``MODE.MERGING`` keeps ``acc`` there -- exactly CANN's dst-preserving
         predicate for an accumulator destination (see :class:`MODE`)
@@ -2422,14 +2180,12 @@ def vmadd(acc: vector, src0: vector, src1: vector, mask: vector = None, mode: tl
 @builtin
 def vaxpy(acc: vector, src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING,
           _semantic=None) -> vector:
-    """
-    Vector AXPY (``acc + scalar * src``), composed as an unmasked
+    """Vector AXPY (``acc + scalar * src``), composed as an unmasked
     ``vmuls`` followed by a masked ``vadd``.
 
     :param acc: accumulator vector register
     :param src: source vector register (same type as ``acc``)
     :param scalar: Python scalar or rank-0 tensor of the register's dtype
-    :param mask: predicate register; defaults to an all-true mask
     :param mode: ``MODE.ZEROING`` (default) zeroes the inactive lanes;
         ``MODE.MERGING`` keeps ``acc`` there, via the merge select on the
         final ``vadd`` (see :class:`MODE`)
@@ -2447,12 +2203,9 @@ def vaxpy(acc: vector, src: vector, scalar, mask: vector = None, mode: tl.conste
 
 @builtin
 def vln(src: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise natural logarithm (``ave.hir.vln``) for f16/f32 registers.
+    """Elementwise natural logarithm (``ave.hir.vln``) for f16/f32 registers.
     ``MODE.MERGING`` keeps ``src`` on the inactive lanes.
 
-    :param src: source vector register
-    :param mask: predicate register; defaults to an all-true mask
     :param mode: ``MODE.ZEROING`` (default) zeroes the inactive lanes;
         ``MODE.MERGING`` keeps ``src`` there (see :class:`MODE`)
     """
@@ -2484,47 +2237,39 @@ def _preg_binary(kind, name, lhs, rhs, mask, _semantic):
 
 @builtin
 def pand(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vector:
-    """
-    Predicate AND (``ave.hir.preg.and``) on i1 registers.
+    """Predicate AND (``ave.hir.preg.and``) on i1 registers.
 
     :param src0: first predicate register
     :param src1: second predicate register (same shape as ``src0``)
-    :param mask: gating predicate; defaults to an all-true mask
     """
     return _preg_binary("and", "pand", src0, src1, mask, _semantic)
 
 
 @builtin
 def por(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vector:
-    """
-    Predicate OR (``ave.hir.preg.or``) on i1 registers.
+    """Predicate OR (``ave.hir.preg.or``) on i1 registers.
 
     :param src0: first predicate register
     :param src1: second predicate register (same shape as ``src0``)
-    :param mask: gating predicate; defaults to an all-true mask
     """
     return _preg_binary("or", "por", src0, src1, mask, _semantic)
 
 
 @builtin
 def pxor(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vector:
-    """
-    Predicate XOR (``ave.hir.preg.xor``) on i1 registers.
+    """Predicate XOR (``ave.hir.preg.xor``) on i1 registers.
 
     :param src0: first predicate register
     :param src1: second predicate register (same shape as ``src0``)
-    :param mask: gating predicate; defaults to an all-true mask
     """
     return _preg_binary("xor", "pxor", src0, src1, mask, _semantic)
 
 
 @builtin
 def pnot(src: vector, mask: vector = None, _semantic=None) -> vector:
-    """
-    Predicate NOT (``ave.hir.preg.not``) on i1 registers.
+    """Predicate NOT (``ave.hir.preg.not``) on i1 registers.
 
     :param src: source predicate register
-    :param mask: gating predicate; defaults to an all-true mask
     """
     _require_vector(src, "src")
     if str(src.dtype) != "int1":
@@ -2559,13 +2304,10 @@ def psel(src0: vector, src1: vector, mask: vector, _semantic=None) -> vector:
 
 @builtin
 def vcmps(src: vector, scalar, mask: vector = None, op: tl.constexpr = CMP.LT, _semantic=None) -> vector:
-    """
-    Elementwise vector-scalar compare returning an i1 mask, composed as a
+    """Elementwise vector-scalar compare returning an i1 mask, composed as a
     scalar broadcast followed by ``vcmp``.
 
-    :param src: source vector register
     :param scalar: Python scalar or rank-0 tensor of the register's dtype
-    :param mask: predicate register; defaults to an all-true mask
     :param op: ``CMP`` value (EQ/NE/GT/GE/LT/LE plus unsigned variants)
     """
     _require_vector(src, "src")
@@ -2595,17 +2337,12 @@ def tail_mask(value, width: tl.constexpr = 32, _semantic=None) -> vector:
 
 @builtin
 def vmull(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> tuple[vector, vector]:
-    """
-    Widening multiply (``ave.hir.mull``): the full-precision product
+    """Widening multiply (``ave.hir.mull``): the full-precision product
     ``src0 * src1`` returned as ``(low, high)`` halves carried in registers
     of the operand type.
 
     For i32 operands the 64-bit signed product is split into the low 32 and
     high 32 bits, both in i32 registers.
-
-    :param src0: first vector register
-    :param src1: second vector register (same type as ``src0``)
-    :param mask: predicate register; defaults to an all-true mask
     """
     _require_vector(src0, "src0")
     _require_vector(src1, "src1")
@@ -2747,8 +2484,7 @@ def vunpack(src: vector, target_dtype, mask=None, part=PART.EVEN, pp="pp0", sign
 @builtin
 def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = ROUND.R, sat: tl.constexpr = True,
          part: tl.constexpr = PART.EVEN, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Elementwise dtype conversion selected by the source/target dtypes:
+    """Elementwise dtype conversion selected by the source/target dtypes:
 
     * fp -> narrower fp: ``ave.hir.vtruncf`` (lane count grows)
     * fp -> wider fp: ``ave.hir.vextf`` (lane count shrinks)
@@ -2765,7 +2501,6 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     reads ``f16[2i]``/``f16[2i+1]`` into ``f32[i]`` and narrowing writes
     ``f16(x[i])`` into lane ``2i``/``2i+1``; ``part`` selects the pair element.
 
-    :param src: source vector register
     :param target_dtype: destination element dtype
     :param mask: predicate register over the narrower element's lanes;
         defaults to an all-true mask
@@ -2812,27 +2547,17 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
 
 @builtin
 def vmins(src, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
-    """
-    Vector-scalar minimum (``ave.hir.vmins`` / ``ave.hir.vumins``).
+    """Vector-scalar minimum (``ave.hir.vmins`` / ``ave.hir.vumins``).
 
     Each active lane computes ``min(src_lane, scalar)``.  Unsigned integer
     inputs select the unsigned AVE form; signed and floating-point inputs use
     the signed form.  No vector broadcasting or implicit dtype conversion is
     performed.
 
-    :param src: Source vector register.
-    :type src: tla.vector
     :param scalar: Scalar bound as a Python/``tl.constexpr`` number or a
         scalar tensor.  It is materialized at the vector element type.
     :type scalar: int, float, tl.constexpr, or scalar tl.tensor
-    :param mask: Optional predicate with one ``i1`` lane per data lane;
-        ``None`` selects an all-true mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode, ``MODE.ZEROING`` (default) or
-        ``MODE.MERGING``.
-    :type mode: tla.simd.MODE
     :return: Minimum vector with the same dtype and lane count as ``src``.
-    :rtype: tla.vector
 
     Supported element types are f16/f32, i8/i16/i32 and u8/u16/u32.  bf16,
     fp8, i64 and u64 are not supported by this vector-scalar path.
@@ -2855,8 +2580,7 @@ def vmins(src, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
 
 @builtin
 def vsstb(src, dst, stride, mask=None, update=False, _semantic=None):
-    """
-    Masked strided store of a vector to a 2-D UB buffer
+    """Masked strided store of a vector to a 2-D UB buffer
     (``ave.hir.store_with_stride``).
 
     The source vector is written as consecutive 32-byte blocks.  Block ``k``
@@ -2865,8 +2589,6 @@ def vsstb(src, dst, stride, mask=None, update=False, _semantic=None):
     a ``tla.buffer`` or a subscripted buffer access such as ``dst[row, col]``.
     This op has no return value.
 
-    :param src: Source vector register.
-    :type src: tla.vector
     :param dst: Two-dimensional UB buffer, or a subscripted buffer access
         carrying two indices.  Its element dtype must match ``src``.
     :type dst: tla.buffer or tla.buffer_access
@@ -2876,7 +2598,6 @@ def vsstb(src, dst, stride, mask=None, update=False, _semantic=None):
     :type stride: int or tl.constexpr
     :param mask: Optional predicate with one ``i1`` lane per source lane;
         ``None`` selects an all-true mask.  Inactive lanes are not written.
-    :type mask: tla.vector or None
     :param update: Compile-time bool.  Only ``False`` is supported; ``True``
         raises ``NotImplementedError``.
     :type update: bool or tl.constexpr
@@ -2966,18 +2687,7 @@ def vabs(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     lane counts are 256 (i8), 128 (i16/f16), 64 (i32/f32), and 64 for i64
     (4096-bit).
 
-    :param src: Source vector register.
-    :type src: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane.
-        ``None`` means an all-true ``pge <ALL>`` mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode.  ``MODE.ZEROING`` emits the bare masked
-        AVE op; ``MODE.MERGING`` emits the same op plus a same-typed ``+0``
-        merge source selected by ``ave.hir.vsel``.  ``MERGING`` does not
-        preserve previous destination lanes.
-    :type mode: tla.simd.MODE
     :return: Vector with the same dtype and lane count as ``src``.
-    :rtype: tla.vector
 
     .. note::
         For unsigned integer values use an explicit select/compare sequence
@@ -2999,18 +2709,7 @@ def vneg(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     64 (32-bit/f32), and 64 for 64-bit integers (4096-bit).  The 64-bit forms
     use the dedicated 2xVL library wrappers.
 
-    :param src: Source vector register.
-    :type src: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane.
-        ``None`` means an all-true ``pge <ALL>`` mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode.  ``MODE.ZEROING`` emits the bare masked
-        AVE op; ``MODE.MERGING`` emits the same op plus a same-typed ``+0``
-        merge source selected by ``ave.hir.vsel``.  ``MERGING`` does not
-        preserve previous destination lanes.
-    :type mode: tla.simd.MODE
     :return: Vector with the same dtype and lane count as ``src``.
-    :rtype: tla.vector
     """
     return _unary_op("vneg", "neg", src, mask, mode, _semantic)
 
@@ -3027,18 +2726,7 @@ def vnot(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     integers.  Full-register lane counts are 256 (8-bit), 128 (16-bit/f16),
     64 (32-bit/f32), and 64 for 64-bit integers (4096-bit).
 
-    :param src: Source vector register.
-    :type src: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane.
-        ``None`` means an all-true ``pge <ALL>`` mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode.  ``MODE.ZEROING`` emits the bare masked
-        AVE op; ``MODE.MERGING`` emits the same op plus a same-typed ``+0``
-        merge source selected by ``ave.hir.vsel``.  ``MERGING`` does not
-        preserve previous destination lanes.
-    :type mode: tla.simd.MODE
     :return: Vector with the same dtype and lane count as ``src``.
-    :rtype: tla.vector
 
     .. note::
         This is a bitwise operation.  For logical conditions use
@@ -3059,18 +2747,7 @@ def vrelu(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     (f16), 64 (f32), and 64 (i32).  There is no dedicated 8/16/64-bit or
     unsigned-integer ReLU lowering.
 
-    :param src: Source vector register.
-    :type src: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane.
-        ``None`` means an all-true ``pge <ALL>`` mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode.  ``MODE.ZEROING`` emits the bare masked
-        AVE op; ``MODE.MERGING`` emits the same op plus a same-typed ``+0``
-        merge source selected by ``ave.hir.vsel``.  ``MERGING`` does not
-        preserve previous destination lanes.
-    :type mode: tla.simd.MODE
     :return: Vector with the same dtype and lane count as ``src``.
-    :rtype: tla.vector
 
     .. note::
         For other supported dtypes use ``vmax(src, vdup(0, dtype))``.
@@ -3090,23 +2767,12 @@ def vsqrt(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> 
     Supported element types: f16/f32.  Full-register lane counts are 128 and
     64 respectively.  There is no integer or 64-bit square-root lowering.
 
-    :param src: Source vector register.
-    :type src: tla.vector
-    :param mask: Optional predicate with one ``i1`` lane per data lane.
-        ``None`` means an all-true ``pge <ALL>`` mask.
-    :type mask: tla.vector or None
-    :param mode: Predication mode.  ``MODE.ZEROING`` emits the bare masked
-        AVE op; ``MODE.MERGING`` emits the same op plus a same-typed ``+0``
-        merge source selected by ``ave.hir.vsel``.  ``MERGING`` does not
-        preserve previous destination lanes.
-    :type mode: tla.simd.MODE
     :param precision: ``None`` or ``PRECISION.FTZ_TRUE`` keeps the hardware SFU
         instruction.  Other precision tiers have no committed AVE lowering and
         are rejected.  Only ``tla.simd.PRECISION`` members are accepted (plain
         strings are rejected).
     :type precision: tla.simd.PRECISION or None
     :return: Vector with the same dtype and lane count as ``src``.
-    :rtype: tla.vector
     """
     _normalize_precision(precision, "vsqrt")
     return _unary_op("vsqrt", "sqrt", src, mask, mode, _semantic)
@@ -3193,12 +2859,8 @@ _UNSIGNED_CMP = {
 
 @builtin
 def vcmp(src0: vector, src1: vector, mask: vector = None, op: tl.constexpr = CMP.EQ, _semantic=None) -> vector:
-    """
-    Elementwise compare (``ave.hir.vcmp``) returning an i1 mask.
+    """Elementwise compare (``ave.hir.vcmp``) returning an i1 mask.
 
-    :param src0: first vector register
-    :param src1: second vector register (same type as ``src0``)
-    :param mask: predicate register; defaults to an all-true mask
     :param op: ``CMP`` value (EQ/NE/GT/GE/LT/LE plus the explicit unsigned
         UGT/UGE/ULT/ULE variants).  For unsigned integer operands the ordered
         comparisons are mapped to their unsigned counterparts automatically.
@@ -3226,20 +2888,16 @@ def vcmp(src0: vector, src1: vector, mask: vector = None, op: tl.constexpr = CMP
 
 @builtin
 def vpack(src: vector, part: tl.constexpr = "part_even", _semantic=None) -> vector:
-    """
-    Pack wider lanes to narrower lanes (``ave.hir.vpack``).
+    """Pack wider lanes to narrower lanes (``ave.hir.vpack``).
 
     The source lanes are narrowed and written into one half of the
     destination register.
 
-    :param src: Source vector register.
-    :type src: tla.vector
     :param part: ``part_even`` (default, low destination half) or
         ``part_odd`` (high destination half), matching :func:`vextf` /
         :func:`vcvt`.
     :type part: str or tl.constexpr
     :return: Vector with twice as many lanes and half the element width.
-    :rtype: tla.vector
 
     The AVE verifier only permits b16 -> b8 and b32 -> b16 narrowing, so the
     supported source types are i16/u16 and i32/u32.  The low/high selector

@@ -72,14 +72,40 @@ class _TLABackend(ascend.AscendBackend):
     def add_stages(self, stages, options, language):
         super().add_stages(stages, options, language)
 
+        native_ttir = stages["ttir"]
+
+        def is_shared(module):
+            return type(module).__module__.startswith("npuir.")
+
+        stages["ttir"] = lambda module, metadata: module if is_shared(module) else native_ttir(module, metadata)
+
         def ttadapter(module, metadata):
             from .compiler import lower_for_backend
 
             metadata["has_auto_blockify_blacklist_op"] = False
-            metadata["tla_compiler_args"] = lower_for_backend(module, options)
-            ascend._export_profile_metadata(module, metadata)
-            ascend._export_program_grid_metadata(module, metadata)
-            text = ascend._serialize_module(module, options)
+            metadata["tla_frontend"] = "npuir" if is_shared(module) else "native"
+            if is_shared(module):
+                from npuir.tla._frontend import kernel_features, prepare
+                from ._options import infer_sync_options, preload_override, _PRELOAD_OPTION
+
+                features = kernel_features(module)
+                if features.pipeline_preload is not None and not options.compile_on_register_based:
+                    raise ValueError("tla.pipeline requires a register-based Ascend target")
+                extra = options.npuir_extra_options
+                flags = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
+                if features.pipeline_preload and preload_override(extra) is None:
+                    flags += (f"--{_PRELOAD_OPTION}=true", )
+                metadata["tla_compiler_args"] = flags + extra
+                prepare(module)
+                metadata.update(profile_scratch_size=0, profile_scratch_align=1, program_grid_transforms=None,
+                                program_grid_mapping_applied=False, coalesce_factor=1, coalesce_axis=-1,
+                                coalesce_grid_ceil_div=False, row_coalescing_applied=False)
+                text = module.operation.get_asm(enable_debug_info=options.debug)
+            else:
+                metadata["tla_compiler_args"] = lower_for_backend(module, options)
+                ascend._export_profile_metadata(module, metadata)
+                ascend._export_program_grid_metadata(module, metadata)
+                text = ascend._serialize_module(module, options)
             if options.debug:
                 ascend.get_dump_manager(metadata["hash"]).put(text, "kernel.ttadapter.mlir", binary=False)
             return text
