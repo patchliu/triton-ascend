@@ -21,26 +21,18 @@
 Ascend-specific builder utilities for code generation.
 """
 
-# The wrapper helpers are shared verbatim with the cann extension; only the
-# method list below is TLA-specific.
-from triton.language.extra.cann.extension.builder import (
-    create_builder_method_wrapper,
-    attach_builder_methods,
-)
+from triton.language.extra.cann.extension.builder import attach_builder_methods
 
-__all__ = [
-    "create_builder_method_wrapper",
-    "attach_builder_methods",
-    "setup_unified_builder",
-]
+__all__ = ["setup_unified_builder"]
 
 
 def setup_unified_builder(main_builder, ascend_builder):
     """Set up a unified builder interface by attaching methods from specialized builders."""
-    # Register scope 'with' handlers here so TLA needs no build-time patch.
-    from .dispatch import register_with_dispatch
+    from triton.compiler.code_generator import WITH_DISPATCH
+    from .code_generator import handle_scope_with
+    from .scope import cube, simd, vector
 
-    register_with_dispatch()
+    WITH_DISPATCH.update(dict.fromkeys((vector, simd, cube, vector.task, cube.task), handle_scope_with))
     # Only attach TLA-specific methods.  The cann setup_unified_builder owns
     # _ascend_builder and the shared methods; re-attaching or reassigning them
     # here would shadow the cann versions for every kernel.
@@ -76,63 +68,13 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_set_ctrl',
         'create_tla_set_atomic',
         'create_tla_get_sub_block_idx',
-        'create_hivm_load',
-        'create_hivm_store',
         'create_hivm_debug',
-        'create_hivm_nd2nz',
-        'create_hivm_fixpipe',
         'create_hivm_mmadl1',
         'create_hivm_mmadl0',
         'create_hivm_mmadmx',
         'create_hivm_load_mx_scale',
-        # Shared helpers the TLA frontend calls directly.
-        'create_annotation_mark',
-        'create_scope_op',
         # TLA-only helpers; the cann extension does not mount parse_attr.
         'get_scope_entry_block',
         'parse_attr',
-        'create_simd_vlds',
-        'create_simd_pld',
-        'create_simd_pst',
-        'create_simd_vgather',
-        'create_simd_vgatherb',
-        'create_simd_vscatter',
-        'create_simd_vunpack',
-        'create_simd_vsts',
-        'create_simd_vsstb',
-        'create_simd_binary',
-        'create_simd_vec_scalar',
-        'create_simd_binary_scalar',
-        'create_simd_shift',
-        'create_simd_shift_scalar',
-        'create_simd_unary',
-        'create_simd_vfma',
-        'create_simd_vreduce',
-        'create_simd_ave_vcpadd',
-        'create_simd_ave_carry',
-        'create_simd_ave_vsqz',
-        'create_simd_ave_vusqz',
-        'create_simd_vci',
-        'create_simd_vmembar',
-        'create_simd_vcmp',
-        'create_simd_vbroadcast',
-        'create_simd_scalar',
-        'create_simd_scalar_int',
-        'create_simd_vsplat',
-        'create_simd_vdup',
-        'create_simd_vcvt',
-        'create_simd_vpack',
-        'create_simd_pred_pack',
-        'create_simd_pred_interleave',
-        'create_simd_vselr',
-        'create_simd_group_reduce',
-        'create_simd_pge',
-        'create_simd_vsel',
-        'create_simd_vintlv',
-        'create_simd_vdintlv',
-        'create_simd_bitcast',
-        'create_simd_preg_binary',
-        'create_simd_preg_unary',
-        'create_simd_vmull',
     ]
     attach_builder_methods(main_builder, ascend_builder, ascend_methods)

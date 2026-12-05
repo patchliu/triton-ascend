@@ -23,9 +23,8 @@ This does not define a device launcher ABI. Standard Triton ASTSource accepts
 pointer strings; this entry point accepts tla.buffer_type without creating
 pointer tensors or changing Triton's global type parser.
 
-The TLA wiring is self-contained: ``setup_unified_builder`` (mounted in
-``CodeGenerator.__init__`` by the patch) registers the ``with tla.scope.*``
-handlers and attaches the TLA builder methods.
+``ast_to_ttir`` mounts the remaining native TLA builder methods and scope
+handlers before visiting the existing Triton AST.
 """
 import re
 from collections import namedtuple
@@ -231,6 +230,7 @@ def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, att
     tla_builder = ascend_ir.tla_builder(context, arch or "")
     tla_builder.set_loc(file_name, begin_line, 0)
     setup_unified_builder(generator.builder, tla_builder)
+    generator.builder._tla_module = generator.module
     generator.visit(fn.parse())
     module = generator.module
     module.context = context
