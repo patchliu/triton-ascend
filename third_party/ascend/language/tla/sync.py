@@ -28,7 +28,8 @@ synchronization and buffer rotation. SIMD memory barriers are managed separately
 
 import enum
 
-from triton.language.core import builtin, _unwrap_if_constexpr, tensor, int64
+from triton.language.core import _unwrap_if_constexpr, tensor, int64
+from ._npuir import npuir
 
 __all__ = [
     "barrier", "set_flag", "wait_flag", "sync_all", "block_set_flag", "block_wait_flag", "mutex_lock", "mutex_unlock",
@@ -127,27 +128,27 @@ def _mode(mode):
     return mode.value
 
 
-@builtin
+@npuir
 def barrier(pipe, _semantic=None):
     """Wait for all preceding instructions on a pipeline."""
     _semantic.builder.create_tla_barrier(_pipe(pipe))
 
 
-@builtin
+@npuir
 def set_flag(pipe1, pipe2, event_id, _semantic=None):
     """Signal completion from producer ``pipe1`` to consumer ``pipe2``."""
     _semantic.builder.create_tla_set_flag(_pipe(pipe1), _pipe(pipe2), _id(event_id, "event_id", MAX_EVENT_ID,
                                                                           _semantic))
 
 
-@builtin
+@npuir
 def wait_flag(pipe1, pipe2, event_id, _semantic=None):
     """Consume the event sent from producer ``pipe1`` to consumer ``pipe2``."""
     _semantic.builder.create_tla_wait_flag(_pipe(pipe1), _pipe(pipe2), _id(event_id, "event_id", MAX_EVENT_ID,
                                                                            _semantic))
 
 
-@builtin
+@npuir
 def sync_all(mode, _semantic=None):
     """Hardware global barrier: False synchronizes AIV, True all AIC/AIV.
 
@@ -161,7 +162,7 @@ def sync_all(mode, _semantic=None):
     _semantic.builder.create_tla_sync_all(mode)
 
 
-@builtin
+@npuir
 def block_set_flag(mode, pipe, flagid, _semantic=None):
     """Signal a logical cross-core flag or a physical intra-block counter.
 
@@ -194,7 +195,7 @@ def block_set_flag(mode, pipe, flagid, _semantic=None):
     _semantic.builder.create_tla_block_set_flag(mode, _pipe(pipe), _id(flagid, "flagid", max_flag_id, _semantic))
 
 
-@builtin
+@npuir
 def block_wait_flag(mode, pipe, flagid, _semantic=None):
     """Wait for a logical cross-core flag or a physical intra-block counter.
 
@@ -233,7 +234,7 @@ def _buffer_sync_args(bufid, pipe, mode, semantic):
     return bufid, pipe, nonblocking
 
 
-@builtin
+@npuir
 def mutex_lock(bufid, pipe, mode=False, _semantic=None):
     """Acquire an Ascend950 buffer synchronization token (``hivm.hir.get_buf``).
 
@@ -262,7 +263,7 @@ def mutex_lock(bufid, pipe, mode=False, _semantic=None):
     _semantic.builder.create_tla_mutex_lock(*_buffer_sync_args(bufid, pipe, mode, _semantic))
 
 
-@builtin
+@npuir
 def mutex_unlock(bufid, pipe, mode=False, _semantic=None):
     """Release an Ascend950 buffer token (``hivm.hir.rls_buf``).
 
@@ -286,7 +287,7 @@ def mutex_unlock(bufid, pipe, mode=False, _semantic=None):
     _semantic.builder.create_tla_mutex_unlock(*_buffer_sync_args(bufid, pipe, mode, _semantic))
 
 
-@builtin
+@npuir
 def sub_block_id(_semantic=None):
     """Index of the current AIV sub-block within its associated Cube block."""
     return tensor(_semantic.builder.create_tla_get_sub_block_idx(), int64)

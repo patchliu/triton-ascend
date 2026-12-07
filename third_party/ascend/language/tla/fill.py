@@ -35,7 +35,8 @@ target the allocation origin instead of the requested region.  These cases
 need the offset carried through the buffer type and a lowering review before
 they can be enabled.
 """
-from triton.language.core import builtin, _unwrap_if_constexpr
+from triton.language.core import _unwrap_if_constexpr
+from ._npuir import npuir
 from .core import buffer, _row_major_strides
 
 # Element types reviewed for the UB scalar fill.  i1 is excluded on purpose:
@@ -85,7 +86,7 @@ def _check_value(value, dtype):
                     f"got {type(value).__name__}")
 
 
-@builtin
+@npuir
 def fill(dst, value, _semantic=None):
     """Fills ``dst`` in place with one scalar value.
 

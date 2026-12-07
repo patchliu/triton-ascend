@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from triton.language.extra import tla
-from triton.language.extra.tla._npuir import Unsupported, frontend
+from triton.language.extra.tla._npuir import frontend
 from triton.language.extra.tla.jit import TLASTSource
 
 
@@ -17,12 +17,10 @@ def test_whole_kernel_fallback():
     with patch('triton.language.extra.tla.compiler.ast_to_ttir', return_value='native') as native:
         with patch('triton.language.extra.tla._npuir.frontend', return_value=None):
             assert source.make_ir(None, None, None, None, None) == 'native'
-        adapter = SimpleNamespace(build_module=lambda *args: (_ for _ in ()).throw(Unsupported()))
-        with patch('triton.language.extra.tla._npuir.frontend', return_value=adapter):
-            assert source.make_ir(None, None, None, None, None) == 'native'
-        assert native.call_count == 2
+        native.assert_called_once()
+        adapter = SimpleNamespace()
         native.reset_mock()
-        for error in (TypeError('dtype'), ValueError('verifier'), RuntimeError('compiler')):
+        for error in (NotImplementedError('operation'), TypeError('dtype'), ValueError('verifier'), RuntimeError('compiler')):
             adapter.build_module = lambda *args: (_ for _ in ()).throw(error)
             with patch('triton.language.extra.tla._npuir.frontend', return_value=adapter):
                 with pytest.raises(type(error), match=str(error)):

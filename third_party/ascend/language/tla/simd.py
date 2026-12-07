@@ -48,8 +48,9 @@ from __future__ import annotations
 import enum
 
 import triton.language as tl
+from ._npuir import npuir
 from .core import buffer, buffer_access, vector, vector_type
-from triton.language.core import builtin, tensor, _unwrap_if_constexpr
+from triton.language.core import tensor, _unwrap_if_constexpr
 
 from . import simd_semantic as ss
 
@@ -893,7 +894,7 @@ def _make_scalar(scalar, dtype, tag, op, _semantic):
                     f"got {type(value).__name__}")
 
 
-@builtin
+@npuir
 def pld(ptr, offsets=None, *, width=8, dist=PRED_DIST.NORM, _semantic=None) -> vector:
     """Load a packed predicate from a contiguous byte UB buffer.
 
@@ -938,7 +939,7 @@ def _check_predicate_address(ptr, offsets, size, name):
         raise ValueError(f"{name} buffer base must be 32-byte aligned")
 
 
-@builtin
+@npuir
 def pst(ptr, offsets_or_val, val=None, _semantic=None):
     """Store a predicate as LSB-first packed bits in a byte UB buffer.
 
@@ -966,7 +967,7 @@ def pst(ptr, offsets_or_val, val=None, _semantic=None):
     _semantic.builder.create_simd_pst(base, indices, val.handle, f"pb{2048 // val.type.lanes}")
 
 
-@builtin
+@npuir
 def vgather(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Gather a full register from contiguous UB using element indices.
 
@@ -1007,7 +1008,7 @@ def vgather(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return vector(handle, vector_type(lanes, ptr.dtype))
 
 
-@builtin
+@npuir
 def vld(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Indexed UB load, using :func:`vgather` and its element-index contract.
 
@@ -1018,7 +1019,7 @@ def vld(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return vgather(ptr, index, mask=mask, mode=mode, _semantic=_semantic)
 
 
-@builtin
+@npuir
 def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vector, vector]:
     """Load two contiguous registers and return their even/odd lanes.
 
@@ -1052,7 +1053,7 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     return vdintlv(a, b, _semantic=_semantic)
 
 
-@builtin
+@npuir
 def vgatherb(base, index, mask=None, _semantic=None) -> vector:
     """Gather eight 32-byte blocks using byte offsets in index lanes 0..7.
 
@@ -1086,7 +1087,7 @@ def _indexed_memory_base(ptr, op):
     return ptr, offsets
 
 
-@builtin
+@npuir
 def vscatter(src, dst, index, mask=None, _semantic=None):
     """Scatter a 32-bit register to UB using uint32 element indices.
 
@@ -1105,7 +1106,7 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
     _semantic.builder.create_simd_vscatter(base, indices, index.handle, mask.handle, src.handle)
 
 
-@builtin
+@npuir
 def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -> vector:
     """
     Vector-register load from UB (``ave.hir.vload``).
@@ -1136,7 +1137,7 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
     return vector(handle, vector_type(lanes, elem_ty))
 
 
-@builtin
+@npuir
 def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None):
     """
     Vector-register masked store to UB (``ave.hir.masked_store``).
@@ -1172,7 +1173,7 @@ def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None)
     _semantic.builder.create_simd_vsts(base, indices, val.handle, mask.handle, dist)
 
 
-@builtin
+@npuir
 def vextf(src, target_dtype, mask=None, part="part_even", _semantic=None) -> vector:
     """Widening float conversion (``ave.hir.vextf``), e.g. bf16/f8e4m3fn -> f32.
 
@@ -1208,7 +1209,7 @@ def _interleave(op, src1, src2, _semantic):
     return vector(res1, ty), vector(res2, ty)
 
 
-@builtin
+@npuir
 def vintlv(src1, src2, _semantic=None):
     """
     Pairwise interleave of two vector registers (``ave.hir.vintlv``,
@@ -1217,7 +1218,7 @@ def vintlv(src1, src2, _semantic=None):
     return _interleave("vintlv", src1, src2, _semantic)
 
 
-@builtin
+@npuir
 def vdintlv(src1, src2, _semantic=None):
     """
     Pairwise deinterleave of two vector registers (``ave.hir.vdintlv``,
@@ -1226,7 +1227,7 @@ def vdintlv(src1, src2, _semantic=None):
     return _interleave("vdintlv", src1, src2, _semantic)
 
 
-@builtin
+@npuir
 def vbitcast(src, dtype_str, _semantic=None) -> vector:
     """
     Bit reinterpretation of a vector register (``vector.bitcast``).
@@ -1276,7 +1277,7 @@ def _binary_op(op, kind, lhs, rhs, _semantic, mask=None, mode=MODE.ZEROING):
     return _binary(kind, lhs, rhs, _semantic, mask=mask, mode=mode)
 
 
-@builtin
+@npuir
 def vmul(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector multiply (``ave.hir.vmul``).
 
@@ -1298,7 +1299,7 @@ def vmul(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _masked_binary("mul", lhs, rhs, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vadd(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector add (``ave.hir.vadd``).
     """
@@ -1339,7 +1340,7 @@ def _scalar_handle(src, scalar, _semantic):
     return _semantic.builder.create_simd_scalar(_elem_tag(src.dtype), float(scalar))
 
 
-@builtin
+@npuir
 def vadds(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector-scalar add (``ave.hir.vadds``).
 
@@ -1371,7 +1372,7 @@ def _check_shift_scalar(scalar):
             raise ValueError(f"shift scalar {value} does not fit int16")
 
 
-@builtin
+@npuir
 def vshl(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector left shift (``ave.hir.vshl``).
 
@@ -1399,7 +1400,7 @@ def vshl(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = M
     return vector(handle, src0.type)
 
 
-@builtin
+@npuir
 def vshr(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector right shift (``ave.hir.vshr``).
 
@@ -1429,7 +1430,7 @@ def vshr(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = M
     return vector(handle, src0.type)
 
 
-@builtin
+@npuir
 def vshls(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise left shift by a scalar amount (``ave.hir.vshls``).
 
@@ -1451,7 +1452,7 @@ def vshls(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZE
     return _shift_scalar("shls", src, scalar, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vshrs(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Right shift each lane by a scalar amount (``ave.hir.vshrs``).
 
@@ -1483,7 +1484,7 @@ def _shift_scalar(kind, src, scalar, mask, mode, _semantic):
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vlrelu(src: vector, alpha, mask: vector = None, _semantic=None) -> vector:
     """Leaky ReLU with a scalar slope (``ave.hir.vlrelus``).
 
@@ -1508,7 +1509,7 @@ def vlrelu(src: vector, alpha, mask: vector = None, _semantic=None) -> vector:
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vprelu(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vector:
     """Parametric ReLU with per-lane slopes (``ave.hir.vprelu``).
 
@@ -1533,7 +1534,7 @@ def vprelu(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> v
     return vector(handle, src0.type)
 
 
-@builtin
+@npuir
 def vaddc(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> tuple[vector, vector]:
     """
     Vector add with carry-out (``vaddc``) for i32/u32 registers.
@@ -1596,7 +1597,7 @@ def _ave_carry(kind, src0, src1, carry, mask, name, _semantic):
     return vector(dst, src0.type), carry_vec
 
 
-@builtin
+@npuir
 def vaddcs(src0: vector, src1: vector, carry: vector, mask: vector = None, _semantic=None) -> tuple[vector, vector]:
     """Add two full 64-lane integer registers with carry-in and carry-out.
 
@@ -1614,7 +1615,7 @@ def vaddcs(src0: vector, src1: vector, carry: vector, mask: vector = None, _sema
     return _ave_carry("vaddcs", src0, src1, carry, mask, "vaddcs", _semantic)
 
 
-@builtin
+@npuir
 def vsubcs(src0: vector, src1: vector, borrow: vector, mask: vector = None, _semantic=None) -> tuple[vector, vector]:
     """Subtract two full 64-lane integer registers with borrow-in and borrow-out.
 
@@ -1632,7 +1633,7 @@ def vsubcs(src0: vector, src1: vector, borrow: vector, mask: vector = None, _sem
     return _ave_carry("vsubcs", src0, src1, borrow, mask, "vsubcs", _semantic)
 
 
-@builtin
+@npuir
 def vcpadd(src: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Sum adjacent source lanes and write the results to the lower half.
 
@@ -1660,7 +1661,7 @@ def vcpadd(src: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, 
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vsqz(src: vector, mask: vector, mode: tl.constexpr = SQUEEZE_STORE.STORED, _semantic=None) -> vector:
     """Stable-compact selected source lanes into the lower result lanes.
 
@@ -1692,7 +1693,7 @@ def vsqz(src: vector, mask: vector, mode: tl.constexpr = SQUEEZE_STORE.STORED, _
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vusqz(mask: vector, dtype="u32", _semantic=None) -> vector:
     """Return the exclusive prefix count of an active-lane predicate.
 
@@ -1714,7 +1715,7 @@ def vusqz(mask: vector, dtype="u32", _semantic=None) -> vector:
     return vector(handle, vector_type(lanes, dtype))
 
 
-@builtin
+@npuir
 def vsubc(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> tuple[vector, vector]:
     """Vector subtract with borrow-out (``vsubc``) for i32/u32 registers.
 
@@ -1752,7 +1753,7 @@ def vsubc(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> tu
     return diff, borrow
 
 
-@builtin
+@npuir
 def vdiv(src0, src1, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> vector:
     """Elementwise vector divide (``ave.hir.vdiv``).
 
@@ -1841,7 +1842,7 @@ def _minmax(op, signed_kind, unsigned_kind, src0, src1, mask, mode, _semantic):
     return vector(handle, src0.type)
 
 
-@builtin
+@npuir
 def vmax(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector maximum (``ave.hir.vmax``).
 
@@ -1855,7 +1856,7 @@ def vmax(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _minmax("vmax", "max", "umax", src0, src1, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vmin(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector minimum (``ave.hir.vmin``).
 
@@ -1869,7 +1870,7 @@ def vmin(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _minmax("vmin", "min", "umin", src0, src1, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vmaxs(src0, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Vector-vs-scalar maximum (``ave.hir.vmaxs`` / ``ave.hir.vumaxs``).
 
@@ -1913,7 +1914,7 @@ def vmaxs(src0, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _merge_inactive(result, mask, src0, mode, _semantic)
 
 
-@builtin
+@npuir
 def vexp(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> vector:
     """Elementwise natural exponential (``ave.hir.vexp``).
 
@@ -1937,7 +1938,7 @@ def vexp(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> v
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vdup(scalar, dtype, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Masked scalar broadcast: broadcast ``scalar`` to a full register
     (``ave.hir.broadcast``, the masked ``vdups`` form).
@@ -1969,7 +1970,7 @@ def vdup(scalar, dtype, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return vector(handle, vector_type(lanes, dtype_obj))
 
 
-@builtin
+@npuir
 def vdups(scalar, dtype, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Masked scalar broadcast (``ave.hir.broadcast`` -> ``vdups.z``).
 
@@ -1980,7 +1981,7 @@ def vdups(scalar, dtype, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector
     return vdup(scalar, dtype, mask=mask, mode=mode, _semantic=_semantic)
 
 
-@builtin
+@npuir
 def vdupv(src, mask=None, pos=POS.LOWEST, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Broadcast one lane of ``src`` to the full register.
 
@@ -2009,7 +2010,7 @@ def vdupv(src, mask=None, pos=POS.LOWEST, mode=MODE.ZEROING, _semantic=None) -> 
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vxor(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise bitwise XOR (``ave.hir.vxor``).
 
@@ -2030,7 +2031,7 @@ def vxor(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _masked_binary("xor", lhs, rhs, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vsub(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector subtract (``ave.hir.vsub``).
 
@@ -2056,7 +2057,7 @@ def vsub(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _masked_binary("sub", lhs, rhs, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vabsdif(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Fused absolute difference (``ave.hir.vabs_diff``).
 
@@ -2075,7 +2076,7 @@ def vabsdif(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _binary_op("vabsdif", "absdiff", lhs, rhs, _semantic, mask=mask, mode=mode)
 
 
-@builtin
+@npuir
 def vexpdif(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Fused exponential difference (``ave.hir.vexpdif``).
 
@@ -2099,7 +2100,7 @@ def vexpdif(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _binary_op("vexpdif", "expdif", lhs, rhs, _semantic, mask=mask, mode=mode)
 
 
-@builtin
+@npuir
 def vor(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise bitwise OR (``ave.hir.vor``).
 
@@ -2120,7 +2121,7 @@ def vor(lhs, rhs, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _masked_binary("or", lhs, rhs, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vand(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise bitwise AND (``ave.hir.vand``).
 
@@ -2132,7 +2133,7 @@ def vand(src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = M
     return _merge_inactive(res, mask, src0, mode, _semantic)
 
 
-@builtin
+@npuir
 def vmuls(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise vector-scalar multiply (``ave.hir.vmuls``).
 
@@ -2149,7 +2150,7 @@ def vmuls(src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZE
     return _merge_inactive(vector(handle, src.type), mask, src, mode, _semantic)
 
 
-@builtin
+@npuir
 def vmula(acc: vector, src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING,
           _semantic=None) -> vector:
     """Vector multiply-accumulate (``ave.hir.vmula``): ``acc + src0 * src1``.
@@ -2164,7 +2165,7 @@ def vmula(acc: vector, src0: vector, src1: vector, mask: vector = None, mode: tl
     return _fma_accumulate("mula", acc, src0, src1, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vmadd(acc: vector, src0: vector, src1: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING,
           _semantic=None) -> vector:
     """
@@ -2177,7 +2178,7 @@ def vmadd(acc: vector, src0: vector, src1: vector, mask: vector = None, mode: tl
     return _fma_accumulate("mula", acc, src0, src1, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vaxpy(acc: vector, src: vector, scalar, mask: vector = None, mode: tl.constexpr = MODE.ZEROING,
           _semantic=None) -> vector:
     """Vector AXPY (``acc + scalar * src``), composed as an unmasked
@@ -2201,7 +2202,7 @@ def vaxpy(acc: vector, src: vector, scalar, mask: vector = None, mode: tl.conste
     return _merge_inactive(res, mask, acc, mode, _semantic)
 
 
-@builtin
+@npuir
 def vln(src: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise natural logarithm (``ave.hir.vln``) for f16/f32 registers.
     ``MODE.MERGING`` keeps ``src`` on the inactive lanes.
@@ -2235,7 +2236,7 @@ def _preg_binary(kind, name, lhs, rhs, mask, _semantic):
     return vector(handle, lhs.type)
 
 
-@builtin
+@npuir
 def pand(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vector:
     """Predicate AND (``ave.hir.preg.and``) on i1 registers.
 
@@ -2245,7 +2246,7 @@ def pand(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vec
     return _preg_binary("and", "pand", src0, src1, mask, _semantic)
 
 
-@builtin
+@npuir
 def por(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vector:
     """Predicate OR (``ave.hir.preg.or``) on i1 registers.
 
@@ -2255,7 +2256,7 @@ def por(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vect
     return _preg_binary("or", "por", src0, src1, mask, _semantic)
 
 
-@builtin
+@npuir
 def pxor(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vector:
     """Predicate XOR (``ave.hir.preg.xor``) on i1 registers.
 
@@ -2265,7 +2266,7 @@ def pxor(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> vec
     return _preg_binary("xor", "pxor", src0, src1, mask, _semantic)
 
 
-@builtin
+@npuir
 def pnot(src: vector, mask: vector = None, _semantic=None) -> vector:
     """Predicate NOT (``ave.hir.preg.not``) on i1 registers.
 
@@ -2280,7 +2281,7 @@ def pnot(src: vector, mask: vector = None, _semantic=None) -> vector:
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def psel(src0: vector, src1: vector, mask: vector, _semantic=None) -> vector:
     """
     Predicate select (``ave.hir.vsel`` over i1 registers): per lane
@@ -2302,7 +2303,7 @@ def psel(src0: vector, src1: vector, mask: vector, _semantic=None) -> vector:
     return vector(handle, src0.type)
 
 
-@builtin
+@npuir
 def vcmps(src: vector, scalar, mask: vector = None, op: tl.constexpr = CMP.LT, _semantic=None) -> vector:
     """Elementwise vector-scalar compare returning an i1 mask, composed as a
     scalar broadcast followed by ``vcmp``.
@@ -2315,7 +2316,7 @@ def vcmps(src: vector, scalar, mask: vector = None, op: tl.constexpr = CMP.LT, _
     return vcmp(src, bc, mask=mask, op=op, _semantic=_semantic)
 
 
-@builtin
+@npuir
 def tail_mask(value, width: tl.constexpr = 32, _semantic=None) -> vector:
     """
     Dynamic prefix predicate (TileLang ``update_mask``): lanes ``[0, value)``
@@ -2335,7 +2336,7 @@ def tail_mask(value, width: tl.constexpr = 32, _semantic=None) -> vector:
     return vcmp(idx, bc, op=CMP.ULT, _semantic=_semantic)
 
 
-@builtin
+@npuir
 def vmull(src0: vector, src1: vector, mask: vector = None, _semantic=None) -> tuple[vector, vector]:
     """Widening multiply (``ave.hir.mull``): the full-precision product
     ``src0 * src1`` returned as ``(low, high)`` halves carried in registers
@@ -2411,7 +2412,7 @@ _PGE_PATTERNS = frozenset(
     ("ALL", "VL1", "VL2", "VL3", "VL4", "VL8", "VL16", "VL32", "VL64", "VL128", "M3", "M4", "H", "Q", "ALLF"))
 
 
-@builtin
+@npuir
 def pset(elem_width: tl.constexpr, dist: tl.constexpr = PAT.ALL, _semantic=None) -> vector:
     """
     Predicate register set by pattern (``ave.hir.pge <pattern>``).
@@ -2433,7 +2434,7 @@ def pset(elem_width: tl.constexpr, dist: tl.constexpr = PAT.ALL, _semantic=None)
     return vector(handle, ty)
 
 
-@builtin
+@npuir
 def vunpack(src: vector, target_dtype, mask=None, part=PART.EVEN, pp="pp0", signed=False, mode=MODE.ZEROING,
             _semantic=None) -> vector:
     """Widen selected integer lanes to a full register through AVE extension.
@@ -2481,7 +2482,7 @@ def vunpack(src: vector, target_dtype, mask=None, part=PART.EVEN, pp="pp0", sign
     return result
 
 
-@builtin
+@npuir
 def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = ROUND.R, sat: tl.constexpr = True,
          part: tl.constexpr = PART.EVEN, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise dtype conversion selected by the source/target dtypes:
@@ -2545,7 +2546,7 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     return vector(handle, vector_type(out_lanes, target_dtype))
 
 
-@builtin
+@npuir
 def vmins(src, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Vector-scalar minimum (``ave.hir.vmins`` / ``ave.hir.vumins``).
 
@@ -2578,7 +2579,7 @@ def vmins(src, scalar, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vsstb(src, dst, stride, mask=None, update=False, _semantic=None):
     """Masked strided store of a vector to a 2-D UB buffer
     (``ave.hir.store_with_stride``).
@@ -2632,7 +2633,7 @@ def vsstb(src, dst, stride, mask=None, update=False, _semantic=None):
     _semantic.builder.create_simd_vsstb(base, indices, stride, src.handle, mask.handle)
 
 
-@builtin
+@npuir
 def vmod(lhs, rhs, _semantic=None) -> vector:
     """
     Elementwise integer modulo (``ave.hir.vmod``) under an all-true mask.
@@ -2640,7 +2641,7 @@ def vmod(lhs, rhs, _semantic=None) -> vector:
     return _binary("mod", lhs, rhs, _semantic)
 
 
-@builtin
+@npuir
 def vsel(mask, true_val, false_val, _semantic=None) -> vector:
     """
     Bitwise select (``ave.hir.vsel``): ``mask ? true_val : false_val``.
@@ -2674,7 +2675,7 @@ def _unary_op(op, kind, src, mask, mode, _semantic):
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vabs(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise absolute value (``ave.hir.vabs``).
 
@@ -2696,7 +2697,7 @@ def vabs(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _unary_op("vabs", "abs", src, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vneg(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise negation (``ave.hir.vneg``).
 
@@ -2714,7 +2715,7 @@ def vneg(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _unary_op("vneg", "neg", src, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vnot(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise bitwise NOT (``ave.hir.vnot``).
 
@@ -2735,7 +2736,7 @@ def vnot(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _unary_op("vnot", "not", src, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vrelu(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Elementwise rectified linear unit (``ave.hir.vrelu``).
 
@@ -2755,7 +2756,7 @@ def vrelu(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return _unary_op("vrelu", "relu", src, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vsqrt(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> vector:
     """Elementwise square root (``ave.hir.vsqrt``).
 
@@ -2778,13 +2779,13 @@ def vsqrt(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> 
     return _unary_op("vsqrt", "sqrt", src, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vrsqrt(src, _semantic=None) -> vector:
     """Elementwise reciprocal square root (``ave.hir.vrsqrt``)."""
     return _unary("rsqrt", src, _semantic)
 
 
-@builtin
+@npuir
 def vreduce(src, kind, mask=None, _semantic=None) -> vector:
     """
     Horizontal reduction (``ave.hir.reduction``) of a vector register.
@@ -2803,7 +2804,7 @@ def vreduce(src, kind, mask=None, _semantic=None) -> vector:
     return vector(handle, src.type)
 
 
-@builtin
+@npuir
 def vcadd(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     """Sum active lanes using AVE reduction; the sum is in lane zero.
 
@@ -2823,7 +2824,7 @@ def _reduce_horiz(op, src, kind, mask, mode, _semantic):
     return vreduce(src, kind, mask=mask, _semantic=_semantic)
 
 
-@builtin
+@npuir
 def vcmax(src: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """
     Horizontal max reduction (``vcmax`` -> ``ave.hir.reduction``).
@@ -2836,7 +2837,7 @@ def vcmax(src: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _
     return _reduce_horiz("vcmax", src, kind, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vcmin(src: vector, mask: vector = None, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
     """
     Horizontal min reduction (``vcmin`` -> ``ave.hir.reduction``).
@@ -2857,7 +2858,7 @@ _UNSIGNED_CMP = {
 }
 
 
-@builtin
+@npuir
 def vcmp(src0: vector, src1: vector, mask: vector = None, op: tl.constexpr = CMP.EQ, _semantic=None) -> vector:
     """Elementwise compare (``ave.hir.vcmp``) returning an i1 mask.
 
@@ -2886,7 +2887,7 @@ def vcmp(src0: vector, src1: vector, mask: vector = None, op: tl.constexpr = CMP
     return vector(handle, vector_type(lanes, tl.int1))
 
 
-@builtin
+@npuir
 def vpack(src: vector, part: tl.constexpr = "part_even", _semantic=None) -> vector:
     """Pack wider lanes to narrower lanes (``ave.hir.vpack``).
 
@@ -2962,7 +2963,7 @@ def _reduce_across(regs, kind, _semantic):
     return vdupv(reduced, _semantic=_semantic)
 
 
-@builtin
+@npuir
 def vreduce_min(regs, _semantic=None) -> vector:
     """
     Reduce a register or list of registers to the global min across all lanes
@@ -2971,7 +2972,7 @@ def vreduce_min(regs, _semantic=None) -> vector:
     return _reduce_across(regs, "min", _semantic)
 
 
-@builtin
+@npuir
 def vci(base, _semantic=None) -> vector:
     """
     Lane-index register: lane ``i`` holds ``base + i`` (``ave.hir.vci``).
@@ -2997,7 +2998,7 @@ def vci(base, _semantic=None) -> vector:
     return vector(handle, vector_type(lanes, tl.int32))
 
 
-@builtin
+@npuir
 def membar(scope, _semantic=None):
     """
     Memory barrier inside a VF (``ave.hir.membar``).
@@ -3032,7 +3033,7 @@ def _predicate_pack(src, part, unpack, _semantic):
     return vector(handle, vector_type(out_lanes, tl.int1))
 
 
-@builtin
+@npuir
 def ppack(src, part=PART.LOWER, _semantic=None):
     """Pack a 64/128-lane predicate into half of a 128/256-lane predicate.
 
@@ -3042,7 +3043,7 @@ def ppack(src, part=PART.LOWER, _semantic=None):
     return _predicate_pack(src, part, False, _semantic)
 
 
-@builtin
+@npuir
 def punpack(src, part=PART.LOWER, _semantic=None):
     """Select LOWER/HIGHER half of a 256/128-lane predicate, returning 128/64 lanes.
 
@@ -3061,7 +3062,7 @@ def _predicate_interleave(a, b, inverse, _semantic):
     return vector(lo, a.type), vector(hi, a.type)
 
 
-@builtin
+@npuir
 def pintlv(src0, src1, _semantic=None):
     """Interleave logical predicate lanes; return the first and second halves.
 
@@ -3071,7 +3072,7 @@ def pintlv(src0, src1, _semantic=None):
     return _predicate_interleave(src0, src1, False, _semantic)
 
 
-@builtin
+@npuir
 def pdintlv(src0, src1, _semantic=None):
     """Deinterleave two concatenated predicates into even and odd logical lanes.
 
@@ -3081,7 +3082,7 @@ def pdintlv(src0, src1, _semantic=None):
     return _predicate_interleave(src0, src1, True, _semantic)
 
 
-@builtin
+@npuir
 def vselr(src, index, mask=None, mode=MODE.ZEROING, _semantic=None):
     """Permute a full register: result[i] = src[index[i]], using native vselr.
 
@@ -3118,7 +3119,7 @@ def _group_reduce_native(kind, src, mask, mode, _semantic):
     return vector(handle, out_type)
 
 
-@builtin
+@npuir
 def vcgadd(src, mask=None, mode=MODE.ZEROING, _semantic=None):
     """Sum active lanes in each 32-byte group on Ascend950 via AVE.
 
@@ -3132,7 +3133,7 @@ def vcgadd(src, mask=None, mode=MODE.ZEROING, _semantic=None):
     return _group_reduce_native("add", src, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vcgmax(src, mask=None, mode=MODE.ZEROING, _semantic=None):
     """Ascend950 maximum of active lanes per 32-byte group; eight results then zeros.
 
@@ -3143,7 +3144,7 @@ def vcgmax(src, mask=None, mode=MODE.ZEROING, _semantic=None):
     return _group_reduce_native("max", src, mask, mode, _semantic)
 
 
-@builtin
+@npuir
 def vcgmin(src, mask=None, mode=MODE.ZEROING, _semantic=None):
     """Ascend950 minimum of active lanes per 32-byte group; eight results then zeros.
 

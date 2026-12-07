@@ -10,6 +10,7 @@ from enum import Enum, IntEnum
 
 from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
                                   float8e4nv, float8e5, _unwrap_if_constexpr)
+from ._npuir import npuir
 from ._decorator import experimental
 from .core import buffer, _row_major_strides
 
@@ -409,7 +410,7 @@ def _route(src, dst, spaces):
         raise ValueError(f"DMA interface expects {spaces}, got {(src.space, dst.space)}")
 
 
-@builtin
+@npuir
 def load_gm_to_ub(src, dst, params=None, _semantic=None):
     """Loads global memory into UB using ``hivm.hir.load``.
 
@@ -443,7 +444,7 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
     _semantic.builder.create_tla_load(src.handle, dst.handle, eviction)
 
 
-@builtin
+@npuir
 def store_ub_to_gm(src, dst, _semantic=None):
     """Stores UB data to global memory using ``hivm.hir.store``.
 
@@ -466,7 +467,7 @@ def store_ub_to_gm(src, dst, _semantic=None):
 
 
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
-@builtin
+@npuir
 def load_gm_to_l1(src, dst, params=None, _semantic=None):
     """Loads GM data into L1 with ND-to-NZ conversion using ``hivm.hir.nd2nz``.
 
@@ -512,7 +513,7 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
     _semantic.builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
 
 
-@builtin
+@npuir
 def load_gm_to_l1_mx_scale(src, dst, params=None, _semantic=None):
     """Loads an MX E8M0 scale tensor into L1 using ``hivm.hir.load_scale``.
 
@@ -544,7 +545,7 @@ def load_gm_to_l1_mx_scale(src, dst, params=None, _semantic=None):
     _semantic.builder.create_hivm_load_mx_scale(src.handle, dst.handle, is_transposed=False)
 
 
-@builtin
+@npuir
 def copy_ub_to_l1(src, dst, *, _semantic=None):
     """Copies UB data into L1 using ``hivm.hir.copy``.
 
@@ -568,7 +569,7 @@ def copy_ub_to_l1(src, dst, *, _semantic=None):
     _semantic.builder.create_tla_copy(src.handle, dst.handle, {})
 
 
-@builtin
+@npuir
 def copy_l1_to_ub(src, dst, *, _semantic=None):
     """Copies L1 NZ data into UB ND layout using ``hivm.hir.l12ub``.
 
@@ -595,7 +596,7 @@ def copy_l1_to_ub(src, dst, *, _semantic=None):
     _semantic.builder.create_tla_l12ub(src.handle, dst.handle)
 
 
-@builtin
+@npuir
 def copy_l1_to_bt(src, dst, params=None, _semantic=None):
     """Copies L1 data into the bias buffer using ``hivm.hir.l12bt``.
 
@@ -645,7 +646,7 @@ def copy_l1_to_fb(src, dst, params=None, _semantic=None):
     raise NotImplementedError("PR #4403 has no L1->FixBUF DMA op; mapping requires backend review")
 
 
-@builtin
+@npuir
 def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     """Copies L1 data into L0A/L0B using ``hivm.hir.l12l0``.
 
@@ -719,7 +720,7 @@ def _fixpipe(src, dst, p, semantic):
                                         unit_flag_ctrl=unit_flag_ctrl, unit_flag_group_id=unit_flag_group_id)
 
 
-@builtin
+@npuir
 def store_l0c_to_gm(src, dst, params=None, _semantic=None):
     """Stores the L0C accumulator to GM using ``hivm.hir.fixpipe``.
 
@@ -746,7 +747,7 @@ def store_l0c_to_gm(src, dst, params=None, _semantic=None):
     _fixpipe(src, dst, _params(params, FixpipeL0C2GMParams), _semantic)
 
 
-@builtin
+@npuir
 def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
     """Copies the L0C accumulator to UB using ``hivm.hir.fixpipe``.
 
@@ -791,7 +792,7 @@ def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
     _fixpipe(src, dst, p, _semantic)
 
 
-@builtin
+@npuir
 def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
     """Copies the L0C accumulator to L1 using ``hivm.hir.fixpipe``.
 
@@ -816,7 +817,7 @@ def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
     _fixpipe(src, dst, _params(params, FixpipeL0C2L1Params), _semantic)
 
 
-@builtin
+@npuir
 def set_ctrl(enable, idx, _semantic=None):
     """Sets or clears a hardware CTRL bit using ``hivm.hir.set_ctrl``.
 
@@ -836,7 +837,7 @@ def set_ctrl(enable, idx, _semantic=None):
     _semantic.builder.create_tla_set_ctrl(_boolean(enable, "enable"), _integer(idx, "idx"))
 
 
-@builtin
+@npuir
 def set_atomic(kind, dtype, _semantic=None):
     """Set the atomic mode for following GM stores; use NONE to reset it."""
     kind = _unwrap_if_constexpr(kind)

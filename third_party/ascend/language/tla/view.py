@@ -31,6 +31,7 @@ Slicing an existing buffer — in GM or any on-chip space — is :func:`subview`
 offsets and strides relative to the source view.
 """
 from triton.language.core import builtin, tensor, int64, _unwrap_if_constexpr
+from ._npuir import npuir
 from .core import buffer, buffer_type, _shape, _row_major_strides
 
 
@@ -143,7 +144,7 @@ def _entry(src, sizes, strides, offsets, semantic):
     return buffer(handle, ty)
 
 
-@builtin
+@npuir
 def subview(src, offsets, sizes, strides=None, _semantic=None):
     """Alias a rank-preserving slice of a buffer without copying data.
 
@@ -219,7 +220,7 @@ def view(src, shape, strides=None, offsets=None, _semantic=None):
                     f"got {type(src).__name__}")
 
 
-@builtin
+@npuir
 def reshape(src, shape, _semantic=None):
     """Rank-only reshape of a contiguous row-major buffer.
 

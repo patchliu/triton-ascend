@@ -67,32 +67,21 @@ class ResolutionTest(unittest.TestCase):
     def test_native_fallback(self):
         self.assertIsNone(resolver.frontend())
 
-    def test_missing_tla_uses_native(self):
+    def test_missing_adapter_does_not_use_native(self):
         self.write_package(self.bundled, "")
-        self.assertIsNone(resolver.frontend())
-
-    def test_missing_shared_frontend_uses_native(self):
-        self.write_package(self.bundled, "")
-        (self.bundled / "npuir/tla").mkdir()
-        (self.bundled / "npuir/tla/__init__.py").write_text("")
-        self.assertIsNone(resolver.frontend())
+        with patch.object(resolver, "__package__", "tla_test"):
+            with self.assertRaises(ModuleNotFoundError):
+                resolver.frontend()
 
     def test_shared_frontend_selected_once(self):
         self.write_package(self.bundled, "")
-        package = self.bundled / "npuir/tla"
-        package.mkdir()
-        (package / "__init__.py").write_text("")
-        (package / "_frontend.py").write_text("_induction_dtype = None\n")
+        provider = resolver.package()
         adapter = ModuleType("adapter")
-        with patch.object(resolver, "__package__", "tla_test"), patch.object(resolver, "import_module",
-                                                                             wraps=resolver.import_module) as imports:
-
-            def resolve(name):
-                return adapter if name == "tla_test._frontend" else __import__(name, fromlist=["*"])
-
-            imports.side_effect = resolve
+        with patch.object(resolver, "import_module", return_value=adapter) as imports:
             self.assertIs(resolver.frontend(), adapter)
             self.assertIs(resolver.frontend(), adapter)
+            imports.assert_called_once()
+        self.assertIs(resolver.package(), provider)
 
     def test_broken_package_is_not_hidden(self):
         self.write_package(self.bundled, "raise ImportError('broken native dependency')")

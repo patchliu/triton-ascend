@@ -35,8 +35,9 @@ Triton kernel and compose the ``@builtin`` simd ops directly.
 import struct
 
 import triton.language as tl
-from triton.language.core import builtin, tensor, _unwrap_if_constexpr
+from triton.language.core import tensor, _unwrap_if_constexpr
 
+from ._npuir import npuir
 from . import simd as S
 from .core import vector
 
@@ -45,7 +46,7 @@ __all__ = ["compensated_rstd", "truncmod", "sqrt"]
 _FP32_MIN_NORMAL = 2.0**-126
 
 
-@builtin
+@npuir
 def truncmod(a, b, _semantic=None):
     """
     Integer remainder with division truncated toward zero.
@@ -75,7 +76,7 @@ def truncmod(a, b, _semantic=None):
     return _semantic.mod(a, b)
 
 
-@builtin
+@npuir
 def sqrt(x, _semantic=None):
     """
     Square root of a scalar or each lane of a SIMD vector.
@@ -167,7 +168,7 @@ def _compensated_rsqrt(value, value_error, estimate, _semantic):
     return refined
 
 
-@builtin
+@npuir
 def compensated_rstd(square_sum, hidden, eps, _semantic=None):
     """
     Compensated reciprocal standard deviation of ``square_sum / hidden + eps``

@@ -24,6 +24,7 @@ import math
 from triton.language import core as tl
 from triton.language.math import abs as _triton_abs
 
+from ._npuir import npuir
 from .core import buffer
 from .scope import _check_not_in_simd
 
@@ -71,7 +72,7 @@ def _bypass_scalar_dcache(buf, bypass_dcache, name):
     return buf.space == "gm" and bypass_dcache
 
 
-@tl.builtin
+@npuir
 def load_scalar(buf, *, bypass_dcache=True, _semantic=None):
     """Load the only element of a GM or UB buffer outside a SIMD VF.
 
@@ -120,7 +121,7 @@ def select(condition, true_value, false_value, _semantic=None):
     return tl.where(condition, true_value, false_value, _semantic=_semantic)
 
 
-@tl.builtin
+@npuir
 def abs(x, _semantic=None):
     """Return the absolute value of a scalar, following ``tl.abs``.
 
@@ -141,7 +142,7 @@ def abs(x, _semantic=None):
     return _triton_abs(x, _semantic=_semantic)
 
 
-@tl.builtin
+@npuir
 def maximum(a, b, propagate_nan: tl.constexpr = tl.PropagateNan.NONE, _semantic=None):
     """Scalar-only ``tl.maximum`` with standard type promotion.
 
@@ -158,7 +159,7 @@ def maximum(a, b, propagate_nan: tl.constexpr = tl.PropagateNan.NONE, _semantic=
     return tl.maximum(a, b, propagate_nan=propagate_nan, _semantic=_semantic)
 
 
-@tl.builtin
+@npuir
 def minimum(a, b, propagate_nan: tl.constexpr = tl.PropagateNan.NONE, _semantic=None):
     """Scalar-only ``tl.minimum`` with standard type promotion.
 
@@ -175,7 +176,7 @@ def minimum(a, b, propagate_nan: tl.constexpr = tl.PropagateNan.NONE, _semantic=
     return tl.minimum(a, b, propagate_nan=propagate_nan, _semantic=_semantic)
 
 
-@tl.builtin
+@npuir
 def cdiv(x, div, _semantic=None, _generator=None):
     """Scalar-only ``tl.cdiv``, with identical promotion and division rules.
 
@@ -197,7 +198,7 @@ def cdiv(x, div, _semantic=None, _generator=None):
     return _generator.call_JitFunction(triton_cdiv, [x, div], {})
 
 
-@tl.builtin
+@npuir
 def cast(input, dtype, fp_downcast_rounding=None, bitcast=False, _semantic=None):
     """Scalar-only ``tl.cast``, with identical conversion and rounding rules.
 
@@ -218,7 +219,7 @@ def cast(input, dtype, fp_downcast_rounding=None, bitcast=False, _semantic=None)
     return tl.cast(input, dtype, fp_downcast_rounding=fp_downcast_rounding, bitcast=bitcast, _semantic=_semantic)
 
 
-@tl.builtin
+@npuir
 def max_value(dtype, _semantic=None):
     """Return the largest finite scalar value representable by ``dtype``.
 
@@ -250,7 +251,7 @@ def max_value(dtype, _semantic=None):
     return _semantic.scalar_constant(value, dtype)
 
 
-@tl.builtin
+@npuir
 def infinity(dtype, _semantic=None):
     """Return a positive infinity scalar with exactly the requested dtype.
 
@@ -268,7 +269,7 @@ def infinity(dtype, _semantic=None):
     return tl.full((), float("inf"), dtype, _semantic=_semantic)
 
 
-@tl.builtin
+@npuir
 def clamp(x, min, max, propagate_nan: tl.constexpr = tl.PropagateNan.NONE, _semantic=None):
     """Scalar-only ``tl.clamp`` with standard type promotion.
 

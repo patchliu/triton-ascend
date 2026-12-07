@@ -42,6 +42,7 @@ from triton.language.core import (
     tensor,
     _unwrap_if_constexpr,
 )
+from ._npuir import npuir
 from ._decorator import experimental
 from .core import buffer, _row_major_strides
 from .dma import _boolean, _is_fp8_buffer, _unit_flag_args
@@ -126,7 +127,7 @@ def _logical_shape(shape):
 
 
 @experimental(when=lambda a, b, *args, **kwargs: _is_fp8_buffer(a) or _is_fp8_buffer(b), feature="FP8")
-@builtin
+@npuir
 def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, unit_flag_ctrl=None, *,
          unit_flag_group_id=None, real_m=None, real_k=None, real_n=None, _semantic=None):
     """Multiplies L1 matrices into L0C using ``hivm.hir.mmadL1``.
@@ -267,7 +268,7 @@ def _check_mmad_l0_buffer(value, name, space, dtype, shape, capacity, alignment)
             raise ValueError(f"tla.cube.mmad_l0 {name} offset exceeds capacity or violates {alignment}-byte alignment")
 
 
-@builtin
+@npuir
 def mmad_l0(a, b, acc, *, m, n, k, bias=None, clear_accum=False, disable_gemv=True, unit_flag_ctrl=None,
             _semantic=None):
     """Multiplies physical L0 tiles into L0C using A5 ``hivm.hir.mmadL0``.
@@ -384,7 +385,7 @@ def _mx_scale(scale, rows, k32, name):
         raise ValueError(f"tla.mmad_mx {name} must have logical shape ({rows}, {k32})")
 
 
-@builtin
+@npuir
 def mmad_mx(a, b, scale_a, scale_b, acc, *, format_a=None, format_b=None, transpose_a=False, transpose_b=False,
             clear_accum=False, bias=None, real_m=None, real_k=None, real_n=None, _semantic=None):
     """Multiplies microscaled L1 matrices into L0C using ``hivm.hir.mmadmxL1``.

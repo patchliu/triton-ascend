@@ -28,7 +28,6 @@ from triton.language import pointer_type, str_to_ty
 from triton.runtime.jit import JITFunction
 from triton.compiler.errors import CompilationError, CompileTimeAssertionFailure
 
-from ._npuir import Unsupported
 from ._options import preload_override
 
 
@@ -44,7 +43,7 @@ class _Body(shared._Body):
             result = super().attribute(value, name)
         except AttributeError:
             if isinstance(value, (ModuleType, EnumMeta)):
-                raise Unsupported(f"NPU-IR has no interface {name!r}") from None
+                raise NotImplementedError(f"NPU-IR has no interface {name!r}") from None
             raise
         return _select if result is scalar.select else result
 
@@ -58,7 +57,7 @@ class _Body(shared._Body):
         raise kind(self.source, node, str(error)) from error
 
     def unsupported(self, message, error_type=SyntaxError):
-        raise Unsupported(message)
+        raise error_type(message)
 
 
 class _Kernel(SharedKernel):
@@ -167,6 +166,10 @@ def _helper(function):
 
 
 def _project(value):
+    path = getattr(value, "_npuir_path", None)
+    if path is not None:
+        namespace, _, name = path.rpartition(".")
+        return getattr(getattr(api, namespace) if namespace else api, name)
     if isinstance(value, tl.constexpr):
         return _project(value.value)
     if isinstance(value, tl.dtype):
@@ -181,7 +184,7 @@ def _project(value):
         return scalar.PropagateNan[value.name]
     if isinstance(value, JITFunction):
         if value.noinline:
-            raise Unsupported("noinline helpers require the native frontend")
+            raise NotImplementedError("noinline helpers require the native frontend")
         return _helper(value.fn)
     module = getattr(value, "__module__", "")
     if isinstance(value, ModuleType):
@@ -204,7 +207,7 @@ def _project(value):
             return _select
         result = getattr(namespace, name, None)
         if result is None:
-            raise Unsupported(f"NPU-IR has no TLA interface {name!r}")
+            raise NotImplementedError(f"NPU-IR has no TLA interface {name!r}")
         return result
     if module.startswith("triton.language") and getattr(value, "__name__", "") in _CONTROL:
         return _CONTROL[value.__name__]

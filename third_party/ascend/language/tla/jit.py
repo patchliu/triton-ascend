@@ -36,20 +36,16 @@ class TLASTSource(ASTSource):
     def hash(self):
         from ._npuir import cache_key
 
-        return sha256(f"tla:shared-ast-v1:{cache_key()}:{super().hash()}".encode()).hexdigest()
+        return sha256(f"tla:shared-ast-v2:{cache_key()}:{super().hash()}".encode()).hexdigest()
 
     def make_ir(self, target, options, codegen_fns, module_map, context):
-        from ._npuir import frontend, Unsupported
+        from ._npuir import frontend
         from .compiler import ast_to_ttir
 
         constexprs = {self.fn.arg_names[i[0]]: value for i, value in self.constants.items()}
         shared = frontend()
         if shared is not None:
-            try:
-                return shared.build_module(self.fn, self.signature, constexprs, options, self.attrs)
-            except Unsupported:
-                # Only a known capability gap selects the original whole kernel.
-                pass
+            return shared.build_module(self.fn, self.signature, constexprs, options, self.attrs)
         return ast_to_ttir(self.fn, self.signature, constexprs, context=context, options=options, attrs=self.attrs)
 
 

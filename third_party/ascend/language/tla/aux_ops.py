@@ -32,11 +32,12 @@ from triton.language.core import (
 )
 
 from triton._C.libtriton import ir
+from ._npuir import npuir
 
 __all__ = ["annotate_multi_buffer", "assume"]
 
 
-@builtin
+@npuir
 def assume(cond, _semantic=None):
     """
     Tell the compiler that a scalar boolean condition is true.
@@ -77,7 +78,7 @@ def compile_hint_impl(ptr, hint_name: str, hint_val, builder: ir.builder):
     builder.create_annotation_mark(ptr.handle, hint_name, hint_val)
 
 
-@builtin
+@npuir
 def annotate_multi_buffer(buf, versions, _semantic=None):
     """
     Declare the multi-buffer version count for one storage buffer.

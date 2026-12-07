@@ -38,16 +38,21 @@ def package():
     return import_module("npuir") if find_spec("npuir") is not None else None
 
 
-class Unsupported(Exception):
-    """The shared frontend cannot represent this kernel; use native TLA."""
+def npuir(original):
+    """Mark a native builtin with its NPU-IR operation name."""
+    from triton.language.core import builtin
+
+    component = original.__module__.rsplit(".", 1)[-1]
+    path = original.__name__
+    if component in ("simd", "cube", "math", "sync"):
+        path = f"{component}.{path}"
+    original._npuir_path = path
+    return builtin(original)
 
 
 @cache
 def frontend():
-    if package() is None or find_spec("npuir.tla") is None or find_spec("npuir.tla._frontend") is None:
-        return None
-    shared = import_module("npuir.tla._frontend")
-    if not hasattr(shared, "_induction_dtype"):
+    if package() is None:
         return None
     return import_module(__package__ + "._frontend")
 
