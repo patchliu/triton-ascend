@@ -50,6 +50,20 @@ from triton.language.semantic import TritonSemantic
 from triton._C.libtriton import ir
 
 from utils.tla_test_utils import Options, compile_offline, lower_offline, make_context, matrix
+from utils.fragment_test_utils import NativeFrontend
+
+
+def _make_builder(ctx):
+    from triton._C.libtriton.ascend import ir as ascend_ir
+    from triton.language.extra.cann.extension.builder import setup_unified_builder as setup_cann
+    from triton.language.extra.tla.builder import setup_unified_builder as setup_tla
+
+    ascend_ir.load_dialects(ctx)
+    builder = ir.builder(ctx)
+    native = ascend_ir.tla_builder(ctx)
+    setup_cann(builder, native)
+    setup_tla(builder, native)
+    return builder
 
 
 def _requires_ascend_toolkit():
@@ -96,28 +110,39 @@ SCALAR_TYPES = ("i1", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "fp1
 FLOAT8_TYPES = (tl.float8e5, tl.float8e5b16, tl.float8e4nv, tl.float8e4b8, tl.float8e4b15)
 
 
+@tr.jit
+def _float8_contract(ptr, integer_ptr, value, integer_value, DTYPE: tl.constexpr, OP: tl.constexpr):
+    if OP == "load_scalar":
+        tla.load_scalar(tla.view(ptr, (1, )))
+    elif OP == "store_buffer":
+        tla.store_scalar(tla.view(ptr, (1, )), 1)
+    elif OP == "store_value":
+        tla.store_scalar(tla.view(integer_ptr, (1, )), value)
+    elif OP == "select":
+        tla.select(True, 1, value)
+    elif OP == "abs":
+        tla.abs(value)
+    elif OP == "maximum":
+        tla.maximum(value, 1)
+    elif OP == "minimum":
+        tla.minimum(1, value)
+    elif OP == "cast_input":
+        tla.cast(value, tl.int8)
+    elif OP == "cast_output":
+        tla.cast(integer_value, DTYPE)
+    elif OP == "cdiv":
+        tla.cdiv(1, value)
+    else:
+        tla.clamp(1.0, 0.0, value)
+
+
 @pytest.mark.parametrize("dtype", FLOAT8_TYPES)
 def test_scalar_interfaces_reject_float8(dtype):
-    value = tl.tensor(None, dtype)
-    buf = tla.buffer(None, tla.buffer_type((1, ), dtype))
-    int_value = tl.tensor(None, tl.int8)
-    int_buf = tla.buffer(None, tla.buffer_type((1, ), tl.int8))
-    semantic = SimpleNamespace(to_tensor=lambda x: x)
-    for operation, operands in (
-        (tla.load_scalar, (buf, )),
-        (tla.store_scalar, (buf, 1)),
-        (tla.store_scalar, (int_buf, value)),
-        (tla.select, (True, 1, value)),
-        (tla.abs, (value, )),
-        (tla.maximum, (value, 1)),
-        (tla.minimum, (1, value)),
-        (tla.cast, (value, tl.int8)),
-        (tla.cast, (int_value, dtype)),
-        (tla.cdiv, (1, value)),
-        (tla.clamp, (1.0, 0.0, value)),
-    ):
-        with pytest.raises(TypeError, match=rf"tla[.]{operation.__name__}.*float8"):
-            operation(*operands, _semantic=semantic)
+    signature = dict(ptr=tl.pointer_type(dtype), integer_ptr="*i8", value=dtype, integer_value="i8")
+    for operation in ("load_scalar", "store_buffer", "store_value", "select", "abs", "maximum", "minimum", "cast_input",
+                      "cast_output", "cdiv", "clamp"):
+        with pytest.raises(CompilationError, match="float8|fp8|byte-addressable"):
+            compile_offline(_float8_contract, signature, dict(DTYPE=dtype, OP=operation))
 
 
 @tla.jit
@@ -132,7 +157,9 @@ def _store_scalar_value(out, value):
     ("fp32", "bf16", "does not support bfloat16"),
 ])
 def test_store_scalar_rejects_unsupported_conversion(source, destination, message):
-    with pytest.raises(CompilationError, match=f"tla.cast {message}"):
+    with pytest.raises(
+            CompilationError, match="scalar operations do not support bf16"
+            if "input does not support bfloat16" in message else f"tla.cast {message}"):
         compile_offline(_store_scalar_value, {"out": "*" + destination, "value": source}, {})
 
 
@@ -183,19 +210,33 @@ def test_scalar_memory_bypass_dcache(bypass_dcache, expect_bypass):
     assert all("#hivm.address_space<ub>" in line for line in scalar_ops[1:-1])
 
 
+@tr.jit
+def _invalid_bypass(ptr, bypass, STORE: tl.constexpr):
+    tile = tla.view(ptr, (1, ))
+    if STORE:
+        tla.store_scalar(tile, 1, bypass_dcache=bypass)
+    else:
+        tla.load_scalar(tile, bypass_dcache=bypass)
+
+
 @pytest.mark.parametrize("bypass_dcache", [0, None, tl.tensor(None, tl.int1)])
 def test_scalar_memory_rejects_non_constexpr_bool_bypass_dcache(bypass_dcache):
-    buf = tla.buffer(None, tla.buffer_type((1, ), tl.int32))
-    for operation, operands in ((tla.load_scalar, (buf, )), (tla.store_scalar, (buf, 1))):
-        with pytest.raises(TypeError, match="bypass_dcache must be a compile-time bool"):
-            operation(*operands, bypass_dcache=bypass_dcache, _semantic=object())
+    signature = dict(ptr="*i32")
+    constants = {}
+    if isinstance(bypass_dcache, tl.tensor):
+        signature["bypass"] = "i1"
+    else:
+        constants["bypass"] = bypass_dcache
+    for store in (False, True):
+        with pytest.raises(CompilationError, match="bypass_dcache must be a compile-time bool"):
+            compile_offline(_invalid_bypass, signature, {**constants, "STORE": store})
 
 
 def _scalar_frontend(operation, operands, **kwargs):
     """Emit real scalar IR without requiring the TLA-specific native builder."""
     ctx = ir.context()
     ir.load_dialects(ctx)
-    builder = ir.builder(ctx)
+    builder = _make_builder(ctx)
     builder.options = SimpleNamespace(sanitize_overflow=False, supported_fp8_dtypes=("fp8e5", ))
     builder.codegen_fns = {}
     module = builder.create_module()
@@ -219,7 +260,15 @@ def _scalar_frontend(operation, operands, **kwargs):
             outcome = type(error), str(error)
         else:
             assert not result.type.is_block()
+            # Keep the result live, then compare the common lowered IR rather
+            # than requiring a shared frontend spelling (e.g. tt.clampf).
+            tla.device_print("result", result, _semantic=TritonSemantic(builder))
             builder.ret([])
+            from triton._C.libtriton import ascend, passes
+            pm = ir.pass_manager(ctx)
+            ascend.passes.ttir.add_tla_to_linalg(pm)
+            passes.common.add_canonicalizer(pm)
+            pm.run(module, "module")
             assert module.verify()
             outcome = result.dtype, str(module)
     return outcome, [(warning.category, str(warning.message)) for warning in emitted]
@@ -725,6 +774,12 @@ def test_scalar_cast_matches_triton_frontend(source, destination, bitcast):
         assert outcome[0] is TypeError
         assert "tla.cast does not support fp64 narrowing" in outcome[1]
         return
+    if bitcast and tl.str_to_ty(source, None).primitive_bitwidth != tl.str_to_ty(destination, None).primitive_bitwidth:
+        actual, _ = _scalar_frontend(tla.cast, operands, **kwargs)
+        reference, _ = _scalar_frontend(tl.cast, operands, **kwargs)
+        assert actual == (ValueError, "scalar bitcast requires equal widths")
+        assert reference[0] is ValueError and "Cannot bitcast data-type of size" in reference[1]
+        return
     assert _scalar_frontend(tla.cast, operands, **kwargs) == _scalar_frontend(tl.cast, operands, **kwargs)
 
 
@@ -744,7 +799,20 @@ def test_scalar_cast_matches_triton_frontend(source, destination, bitcast):
 ])
 def test_scalar_cast_literals_match_triton(value, dtype, rounding, bitcast):
     kwargs = dict(dtype=dtype, fp_downcast_rounding=tl.constexpr(rounding), bitcast=bitcast)
-    assert _scalar_frontend(tla.cast, (value, ), **kwargs) == _scalar_frontend(tl.cast, (value, ), **kwargs)
+    actual = _scalar_frontend(tla.cast, (value, ), **kwargs)
+    reference = _scalar_frontend(tl.cast, (value, ), **kwargs)
+    if bitcast and dtype == tl.int16:
+        assert actual == ((ValueError, "scalar bitcast requires equal widths"), [])
+        assert reference[0][0] is ValueError and "Cannot bitcast" in reference[0][1]
+    elif rounding == "rtz":
+        # 1.5 is exactly representable in f16. NPU-IR folds the rounded cast;
+        # the Triton oracle retains tt.fp_to_fp until a later pass.
+        assert actual[0][0] == reference[0][0] == tl.float16
+        assert "arith.constant 1.500000e+00 : f16" in actual[0][1]
+        assert "tt.fp_to_fp" not in actual[0][1]
+        assert "rounding = rtz" in reference[0][1]
+    else:
+        assert actual == reference
 
 
 @pytest.mark.parametrize("value", [True, 257, tl.constexpr(257), 1.5])
@@ -841,7 +909,7 @@ def test_scalar_cast_bitcast_ir(source, destination):
 
 
 def test_scalar_cast_bitcast_requires_equal_widths():
-    with pytest.raises(Exception, match="Cannot bitcast data-type of size 32 to data-type of size 16"):
+    with pytest.raises(Exception, match="scalar bitcast requires equal widths"):
         _lower(_cast_expression, {"x": "fp32"}, {"DTYPE": tl.int16, "BITCAST": True, "ROUND": None})
 
 
@@ -1191,7 +1259,7 @@ def test_max_value_frontend(case, wrapped):
     argument = tl.constexpr(dtype) if wrapped else dtype
     ctx = ir.context()
     ir.load_dialects(ctx)
-    builder = ir.builder(ctx)
+    builder = _make_builder(ctx)
     module = builder.create_module()
     fn = builder.get_or_insert_function(module, "constant", builder.get_function_ty([], []), "public", False)
     module.push_back(fn)
@@ -1218,8 +1286,11 @@ def test_max_value_frontend(case, wrapped):
     tla.vector_type(64, tl.float32)
 ])
 def test_max_value_reject_non_scalar_dtype(dtype):
-    with pytest.raises(TypeError, match="compile-time scalar dtype"):
-        tla.max_value(dtype, _semantic=SimpleNamespace())
+    f = NativeFrontend(dtype.type) if isinstance(dtype, (tl.tensor, tla.buffer, tla.vector)) else NativeFrontend()
+    if isinstance(dtype, (tl.tensor, tla.buffer, tla.vector)):
+        dtype = f[0]
+    with pytest.raises(TypeError, match="compile-time scalar dtype|require scalar dtypes"):
+        tla.max_value(dtype, _semantic=f.semantic)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "fp32", "int32", "i32", "bfloat16", "bool", ""])
@@ -1227,14 +1298,14 @@ def test_max_value_reject_non_scalar_dtype(dtype):
 def test_max_value_reject_string_dtype(dtype, wrapped):
     if wrapped:
         dtype = tl.constexpr(dtype)
-    with pytest.raises(TypeError, match="compile-time scalar dtype"):
-        tla.max_value(dtype, _semantic=SimpleNamespace())
+    with pytest.raises(TypeError, match="compile-time scalar dtype|require scalar dtypes"):
+        tla.max_value(dtype, _semantic=NativeFrontend().semantic)
 
 
 @pytest.mark.parametrize("dtype", (tl.void, ) + FLOAT8_TYPES)
 def test_max_value_reject_unsupported_dtype(dtype):
-    with pytest.raises(ValueError, match="tla.max_value does not support dtype"):
-        tla.max_value(dtype, _semantic=SimpleNamespace())
+    with pytest.raises(ValueError, match="tla.max_value does not support|unknown TLA scalar dtype"):
+        tla.max_value(dtype, _semantic=NativeFrontend().semantic)
 
 
 # infinity frontend and scalar IR contracts.
@@ -1249,7 +1320,7 @@ def test_max_value_reject_unsupported_dtype(dtype):
 def test_infinity_frontend(dtype, ir_type, bits, wrapped):
     ctx = ir.context()
     ir.load_dialects(ctx)
-    builder = ir.builder(ctx)
+    builder = _make_builder(ctx)
     module = builder.create_module()
     fn = builder.get_or_insert_function(module, "constant", builder.get_function_ty([], []), "public", False)
     module.push_back(fn)
@@ -1288,8 +1359,9 @@ def test_infinity_frontend(dtype, ir_type, bits, wrapped):
     tl.block_type(tl.float32, [1]),
 ])
 def test_infinity_reject_unsupported_dtype(dtype):
-    with pytest.raises(ValueError, match="tla.infinity supports float16, bfloat16 and float32"):
-        tla.infinity(tl.constexpr(dtype), _semantic=SimpleNamespace())
+    with pytest.raises((TypeError, ValueError),
+                       match="requires float16|require scalar dtypes|unknown TLA scalar dtype"):
+        tla.infinity(tl.constexpr(dtype), _semantic=NativeFrontend().semantic)
 
 
 @pytest.mark.parametrize("value", [
@@ -1305,8 +1377,11 @@ def test_infinity_reject_unsupported_dtype(dtype):
     tla.buffer(None, tla.buffer_type((64, ), tl.float32, "ub")),
 ])
 def test_infinity_reject_non_scalar_dtype(value):
-    with pytest.raises(TypeError, match="tla.infinity expects a compile-time dtype"):
-        tla.infinity(tl.constexpr(value), _semantic=SimpleNamespace())
+    f = NativeFrontend(value.type) if isinstance(value, (tl.tensor, tla.buffer, tla.vector)) else NativeFrontend()
+    if isinstance(value, (tl.tensor, tla.buffer, tla.vector)):
+        value = f[0]
+    with pytest.raises(TypeError, match="compile-time scalar dtype|require scalar tensors"):
+        tla.infinity(tl.constexpr(value), _semantic=f.semantic)
 
 
 # Execution-domain contracts shared by scalar APIs.

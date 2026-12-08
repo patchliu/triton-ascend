@@ -94,7 +94,7 @@ def test_rejects_out_of_range():
     def vector_too_large():
         tla.sync.block_set_flag(tla.sync.MODE.INTRA, tla.sync.PIPE.MTE2, 16)
 
-    with pytest.raises(Exception, match="flagid must be in"):
+    with pytest.raises(Exception, match="sync_id must be in"):
         compile_offline(vector_too_large, {}, {})
 
     @tla.jit
@@ -102,7 +102,7 @@ def test_rejects_out_of_range():
         with tla.scope.cube():
             tla.sync.block_set_flag(tla.sync.MODE.INTRA, tla.sync.PIPE.F, 32)
 
-    with pytest.raises(Exception, match="flagid must be in"):
+    with pytest.raises(Exception, match="sync_id must be in"):
         compile_offline(cube_too_large, {}, {})
 
 

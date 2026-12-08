@@ -18,11 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 """Explicit on-chip TLA memref allocation."""
-from triton.language.core import builtin, _unwrap_if_constexpr
-from .core import buffer, buffer_type, _normalize_space
+
+from ._npuir import npuir
 
 
-@builtin
+@npuir
 def alloc(shape, dtype, space=None, _semantic=None):
     """Allocates an uninitialized, contiguous on-chip buffer.
 
@@ -58,9 +58,4 @@ def alloc(shape, dtype, space=None, _semantic=None):
     Use ``tla.annotate_multi_buffer(buf, n)`` to request multi-buffering
     for the allocated buffer.
     """
-    space = _unwrap_if_constexpr(space)
-    space = _normalize_space(space if space is not None else "ub")
-    if space == "gm":
-        raise ValueError("GM buffers must be supplied as kernel arguments")
-    ty = buffer_type(shape, dtype, space)
-    return buffer(_semantic.builder.create_tla_alloc(ty.to_ir(_semantic.builder)), ty)
+    ...

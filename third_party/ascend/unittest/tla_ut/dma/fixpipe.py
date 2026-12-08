@@ -149,7 +149,7 @@ def test_ub_nz2nz_dst_stride():
             mod, _ = compile_offline(config_ir, signature, constexprs)
             assert "fixpipe" in str(mod)
         else:
-            with pytest.raises(CompilationError, match="destination block stride 65536 exceeds 65535 elements"):
+            with pytest.raises(CompilationError, match="destination block stride exceeds 65535 elements"):
                 compile_offline(config_ir, signature, constexprs)
 
 

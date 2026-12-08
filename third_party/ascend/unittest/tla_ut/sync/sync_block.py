@@ -106,14 +106,14 @@ def test_rejects_non_enum_mode():
     def string_mode():
         tla.sync.block_set_flag("BLOCK", tla.sync.PIPE.F, 0)
 
-    with pytest.raises(Exception, match="MODE enum"):
+    with pytest.raises(Exception, match="mode must be a tla.sync.MODE member"):
         compile_offline(string_mode, {}, {})
 
     @tla.jit
     def int_mode():
         tla.sync.block_set_flag(2, tla.sync.PIPE.F, 0)
 
-    with pytest.raises(Exception, match="MODE enum"):
+    with pytest.raises(Exception, match="mode must be a tla.sync.MODE member"):
         compile_offline(int_mode, {}, {})
 
 
@@ -123,7 +123,7 @@ def test_rejects_pipe_for_enclosing_core():
     def vector_mte1():
         tla.sync.block_set_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE1, 0)
 
-    with pytest.raises(Exception, match="not supported by the enclosing vector core"):
+    with pytest.raises(Exception, match="PIPE_MTE1 is unavailable on the enclosing core"):
         compile_offline(vector_mte1, {}, {})
 
     @tla.jit
@@ -131,7 +131,7 @@ def test_rejects_pipe_for_enclosing_core():
         with tla.scope.cube():
             tla.sync.block_set_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.V, 0)
 
-    with pytest.raises(Exception, match="not supported by the enclosing cube core"):
+    with pytest.raises(Exception, match="PIPE_V is unavailable on the enclosing core"):
         compile_offline(cube_v, {}, {})
 
     @tla.jit

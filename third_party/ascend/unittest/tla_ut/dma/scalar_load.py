@@ -50,17 +50,22 @@ def test_ir(masked, output_dir=None):
         assert "memref.load" not in else_body
 
 
-@pytest.mark.parametrize("operand,error,match", [
-    (tl.tensor(None, tl.pointer_type(tl.int32)), TypeError, "expects a GM or UB tla.buffer"),
-    (tla.buffer(None, tla.buffer_type((1, ), tl.int32, "l1")), TypeError, "expects a GM or UB tla.buffer"),
-    (tla.buffer(None, tla.buffer_type((2, 1), tl.int32)), ValueError, "single-element"),
-    (tla.buffer(None, tla.buffer_type((None, ), tl.int32)), ValueError, "single-element"),
-    (tla.buffer(None, tla.buffer_type((1, ), tl.int1)), TypeError, "byte-addressable"),
+@pytest.mark.parametrize("kind,error,match", [
+    (tl.pointer_type(tl.int32), TypeError, "scalar tensors"),
+    (tla.buffer_type((1, ), tl.int32, "l1"), TypeError, "GM or UB"),
+    (tla.buffer_type((2, 1), tl.int32), ValueError, "every extent to be 1"),
+    (tla.buffer_type((None, ), tl.int32), ValueError, "every extent to be 1"),
+    (tla.buffer_type((1, ), tl.int1), TypeError, "byte-addressable"),
 ])
-def test_scalar_rejects_unsupported_buffer(operand, error, match):
-    for operation, args in ((tla.load_scalar, (operand, )), (tla.store_scalar, (operand, 1))):
+def test_scalar_rejects_unsupported_buffer(kind, error, match):
+    from utils.fragment_test_utils import NativeFrontend
+    for operation in (tla.load_scalar, tla.store_scalar):
+        f = NativeFrontend(kind, tl.int32)
+        args = (f[0], ) if operation is tla.load_scalar else (f[0], f[1])
+        before = str(f.module)
         with pytest.raises(error, match=match):
-            operation(*args, _semantic=object())
+            operation(*args, _semantic=f.semantic)
+        assert str(f.module) == before
 
 
 def _convert_ir(tmp_path, body):
@@ -198,7 +203,7 @@ def test_scalar_buffer_roundtrip_ir():
                      output_index="i32")
     mod, ctx = compile_offline(scalar_buffer_roundtrip, signature, {"DTYPE": tl.int32})
     text = str(lower_offline(mod, ctx))
-    assert "memref.subview" in text and "arith.extui" in text
+    assert "memref.subview" in text and "arith.index_castui" in text
     assert text.count("memref.alloc") == 1
     for op in ("memref.load", "memref.store"):
         accesses = [line for line in text.splitlines() if f"{op} " in line]

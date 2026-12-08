@@ -30,16 +30,10 @@ Slicing an existing buffer — in GM or any on-chip space — is :func:`subview`
 ``subview(buf, offsets, sizes, strides)`` lowers to a ``memref.subview`` with
 offsets and strides relative to the source view.
 """
+
+from ._npuir import npuir
 from triton.language.core import builtin, tensor, int64, _unwrap_if_constexpr
-from .core import buffer, buffer_type, _shape, _row_major_strides
-
-
-def _numel(sizes):
-    """Total element count of a static shape (positive ints)."""
-    n = 1
-    for size in sizes:
-        n *= size
-    return n
+from .core import buffer, buffer_type
 
 
 def _check_scalar_int(value):
@@ -66,11 +60,6 @@ def _is_dynamic(value):
     return isinstance(value, tensor)
 
 
-def _to_ir_dim(semantic, value):
-    """A dim entry for the builder: runtime handles stay values, ints stay ints."""
-    return semantic.to_tensor(value).handle if _is_dynamic(value) else value
-
-
 def _runtime_row_major(sizes, semantic):
     """Row-major strides; dynamic sizes contribute runtime products."""
     strides = [1] * len(sizes)
@@ -82,34 +71,6 @@ def _runtime_row_major(sizes, semantic):
         else:
             stride = stride * sizes[i]
     return strides
-
-
-def _subview(src, sizes, steps, offsets, semantic):
-    """Rank-preserving memref subview with mixed static/dynamic parameters."""
-    # A single dynamic entry makes the view runtime-shaped, deferring the
-    # bounds decision for the whole view to runtime; only fully static
-    # slices are rejected up front.
-    static_view = not any(_is_dynamic(v) for v in offsets + sizes + steps)
-    offset_handles, size_dims, step_dims = [], [], []
-    result_shape, result_strides = [], []
-    for offset, size, step, extent, src_stride in zip(offsets, sizes, steps, src.shape, src.strides):
-        offset = _check_scalar_int(offset)
-        size = _check_dim(size, "sizes")
-        step = _check_dim(step, "strides")
-        if (static_view and extent is not None and (offset < 0 or offset + (size - 1) * step >= extent)):
-            raise ValueError("static view is outside the source buffer")
-        index = semantic.to_tensor(offset)
-        if isinstance(index, tensor) and index.dtype.is_int_unsigned():
-            # The native index cast widens signless integers as signed.
-            index = semantic.cast(index, int64)
-        offset_handles.append(index.handle)
-        size_dims.append(_to_ir_dim(semantic, size))
-        step_dims.append(_to_ir_dim(semantic, step))
-        result_shape.append(None if _is_dynamic(size) else size)
-        result_strides.append(None if (src_stride is None or _is_dynamic(step)) else src_stride * step)
-    ty = buffer_type(tuple(result_shape), src.dtype, src.space, tuple(result_strides), offset=None)
-    handle = semantic.builder.create_tla_subview(src.handle, offset_handles, size_dims, step_dims)
-    return buffer(handle, ty)
 
 
 def _entry(src, sizes, strides, offsets, semantic):
@@ -143,7 +104,7 @@ def _entry(src, sizes, strides, offsets, semantic):
     return buffer(handle, ty)
 
 
-@builtin
+@npuir
 def subview(src, offsets, sizes, strides=None, _semantic=None):
     """Alias a rank-preserving slice of a buffer without copying data.
 
@@ -158,15 +119,7 @@ def subview(src, offsets, sizes, strides=None, _semantic=None):
     a compact prefix with a different pitch can instead be expressed by
     flattening, taking a one-dimensional subview, and reshaping that subview.
     """
-    if not isinstance(src, buffer):
-        raise TypeError("tla.subview expects a tla.buffer, "
-                        f"got {type(src).__name__}")
-    sizes = tuple(_check_dim(s, "sizes") for s in sizes)
-    steps = (1, ) * len(sizes) if strides is None else tuple(_check_dim(s, "strides") for s in strides)
-    offsets = tuple(_check_scalar_int(o) for o in offsets)
-    if not (len(sizes) == len(src.shape) == len(steps) == len(offsets)):
-        raise ValueError("subview sizes, offsets and strides must match source rank")
-    return _subview(src, sizes, steps, offsets, _semantic)
+    ...
 
 
 @builtin
@@ -219,7 +172,7 @@ def view(src, shape, strides=None, offsets=None, _semantic=None):
                     f"got {type(src).__name__}")
 
 
-@builtin
+@npuir
 def reshape(src, shape, _semantic=None):
     """Rank-only reshape of a contiguous row-major buffer.
 
@@ -232,29 +185,4 @@ def reshape(src, shape, _semantic=None):
     result type and is never reset to the allocation origin. Non-contiguous
     slices are rejected. The element count is preserved exactly.
     """
-    if not isinstance(src, buffer):
-        raise TypeError("tla.reshape expects a tla.buffer, "
-                        f"got {type(src).__name__}")
-    if any(dim is None or stride is None for dim, stride in zip(src.shape, src.strides)):
-        raise ValueError("tla.reshape requires a statically shaped buffer; "
-                         "use tla.view/subview for dynamic tiles")
-    sizes = _shape(shape)
-    numel = _numel(sizes)
-    if numel != _numel(src.shape):
-        raise ValueError(f"tla.reshape element count mismatch: "
-                         f"{src.shape} -> {sizes}")
-    if src.strides != _row_major_strides(src.shape):
-        raise ValueError("tla.reshape requires a contiguous row-major buffer; "
-                         "use tla.subview for strided tiles")
-    if sizes == src.shape:
-        return src  # no-op reshape
-    b = _semantic.builder
-    ty = buffer_type(sizes, src.dtype, src.space, offset=src.offset)
-    dst_ty = ty.to_ir(b)
-    handle = src.handle
-    if len(src.shape) > 1:  # flatten to 1-D
-        flat_ty = buffer_type((numel, ), src.dtype, src.space, offset=src.offset).to_ir(b)
-        handle = b.create_tla_collapse_shape(handle, flat_ty, [list(range(len(src.shape)))])
-    if len(sizes) > 1:  # unflatten from 1-D to the target shape
-        handle = b.create_tla_expand_shape(handle, dst_ty, [list(range(len(sizes)))])
-    return buffer(handle, ty)
+    ...

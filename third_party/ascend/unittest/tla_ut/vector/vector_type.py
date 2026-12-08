@@ -39,27 +39,22 @@ def test_invalid_element_type(dtype):
         tla.vector_type(64, dtype)
 
 
-class NoBuilder:
-    """Invalid inputs must fail before reaching any builder operation."""
-
-    @property
-    def builder(self):
-        raise AssertionError("invalid SIMD input reached the builder")
-
-
 def test_operand_validation():
-    sem = NoBuilder()
-    vec = tla.vector(None, tla.vector_type(64, tl.float32))
-    tensor = tl.tensor(None, tl.block_type(tl.float32, [64]))
-    with pytest.raises(TypeError, match="tla.vector"):
-        tla.simd.vadd(tensor, tensor, _semantic=sem)
-    with pytest.raises(ValueError, match="same-typed"):
-        tla.simd.vadd(vec, tla.vector(None, tla.vector_type(128, tl.float32)), _semantic=sem)
-    for mask in (vec, tla.vector(None, tla.vector_type(128, tl.int1))):
-        with pytest.raises(ValueError, match="mask must be"):
-            tla.simd.vsel(mask, vec, vec, _semantic=sem)
-    with pytest.raises(TypeError, match="tla.vector"):
-        tla.simd.vreduce_min([vec, vec, tensor], _semantic=sem)
+    from utils.fragment_test_utils import NativeFrontend
+    f = NativeFrontend(tla.vector_type(64, tl.float32), tla.vector_type(128, tl.float32), tla.vector_type(128, tl.int1),
+                       tl.block_type(tl.float32, [64]), simd=True)
+    vec, wide, mask, tensor = f.values
+    for operation, args, error, message in (
+        (tla.simd.vadd, (tensor, tensor), TypeError, "scalar tensors"),
+        (tla.simd.vadd, (vec, wide), TypeError, "matching vector types"),
+        (tla.simd.vsel, (vec, vec, vec), ValueError, "predicate with 64 lanes"),
+        (tla.simd.vsel, (mask, vec, vec), ValueError, "predicate with 64 lanes"),
+        (tla.simd.vreduce_min, ([vec, vec, tensor], ), TypeError, "scalar tensors"),
+    ):
+        before = str(f.module)
+        with pytest.raises(error, match=message):
+            operation(*args, _semantic=f.semantic)
+        assert str(f.module) == before
 
 
 @tr.jit

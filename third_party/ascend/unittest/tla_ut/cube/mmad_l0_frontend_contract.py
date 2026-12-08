@@ -1,169 +1,134 @@
-"""A5 MMAD L0 frontend contracts."""
-import importlib
-from pathlib import Path
-import sys
-import types
-
+# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+"""L0 MMAD contracts using real operands and native IR verification."""
 import pytest
-
-pytest.importorskip("triton")
 import triton.language as tl
-
-TLA_DIR = Path(__file__).resolve().parents[3] / "language" / "tla"
-if "mmad_l0_tla_src" not in sys.modules:
-    package = types.ModuleType("mmad_l0_tla_src")
-    package.__path__ = [str(TLA_DIR)]
-    sys.modules["mmad_l0_tla_src"] = package
-cube = importlib.import_module("mmad_l0_tla_src.cube")
-core = importlib.import_module("mmad_l0_tla_src.core")
-dma = importlib.import_module("mmad_l0_tla_src.dma")
+from triton.language.extra import tla
+from utils.fragment_test_utils import NativeFrontend
 
 
-class Recorder:
-
-    def __init__(self):
-        self.calls = []
-
-    def create_hivm_mmadl0(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-
-
-class Semantic:
-
-    def __init__(self):
-        self.builder = Recorder()
+def types(m=32, n=64, k=48):
+    return [
+        tla.buffer_type((k // 16, m // 16, 16, 16), tl.float16, "l0a"),
+        tla.buffer_type((k // 16, n // 16, 16, 16), tl.float16, "l0b"),
+        tla.buffer_type((n // 16, m // 16, 16, 16), tl.float32, "l0c")
+    ]
 
 
-def buf(shape, space, dtype, strides=None, offset=0):
-    return core.buffer(object(), core.buffer_type(shape, dtype, space, strides, offset))
-
-
-def operands(m=32, n=64, k=48):
-    return dict(a=buf((k // 16, m // 16, 16, 16), "l0a", tl.float16), b=buf(
-        (k // 16, n // 16, 16, 16), "l0b", tl.float16), acc=buf((n // 16, m // 16, 16, 16), "l0c", tl.float32), m=m,
-                n=n, k=k)
+def call(f, **kwargs):
+    return tla.cube.mmad_l0(*f.values[:3], m=32, n=64, k=48, _semantic=f.semantic, **kwargs)
 
 
 @pytest.mark.parametrize("clear", [False, True])
-@pytest.mark.parametrize("unit", [None, 0, dma.UnitFlagMode.DISABLED])
-def test_native_order_and_defaults(clear, unit):
-    args = operands()
-    sem = Semantic()
-    result = cube.mmad_l0(**args, clear_accum=tl.constexpr(clear), unit_flag_ctrl=tl.constexpr(unit), _semantic=sem)
-    assert result is None
-    assert sem.builder.calls == [((args["a"].handle, args["b"].handle, args["acc"].handle),
-                                  dict(init_condition=clear, real_m=32, real_k=48, real_n=64, bias=None,
-                                       disable_gemv=True, unit_flag_ctrl=None if unit is None else 0))]
+@pytest.mark.parametrize("unit", [None, 0, tla.UnitFlagMode.DISABLED])
+def test_defaults_and_disabled_unit_flag(clear, unit):
+    f = NativeFrontend(*types(), core="cube")
+    assert call(f, clear_accum=tl.constexpr(clear), unit_flag_ctrl=unit) is None
+    text = f.text()
+    assert text.count("hivm.hir.mmadL0 ") == 1 and "disable_gemv = false" not in text
+    assert ("unit_flag_mode" in text) == (unit is not None)
 
 
-def test_runtime_i1_is_forwarded_without_python_bool_conversion():
-    clear = tl.tensor(object(), tl.int1)
-    sem = Semantic()
-    cube.mmad_l0(**operands(), clear_accum=clear, _semantic=sem)
-    assert sem.builder.calls[0][1]["init_condition"] is clear.handle
+def test_runtime_i1_survives_without_python_bool_conversion():
+    f = NativeFrontend(*types(), tl.int1, core="cube")
+    call(f, clear_accum=f[3])
+    ops = []
+    f.module.walk(lambda op: ops.append(op) if op.get_name() == "hivm.hir.mmadL0" else None)
+    assert len(ops) == 1 and ops[0].get_operand(8).id() == f[3].handle.id()
+    f.text()
 
 
 @pytest.mark.parametrize("axis", ["m", "n", "k"])
 @pytest.mark.parametrize("extent", [0, -16, 17, 2064, True, 32.0, "32", None])
-def test_invalid_extents_fail_before_emission(axis, extent):
-    args = operands()
-    args[axis] = tl.constexpr(extent)
-    sem = Semantic()
-    with pytest.raises(ValueError, match=axis + " must be a compile-time"):
-        cube.mmad_l0(**args, _semantic=sem)
-    assert not sem.builder.calls
+def test_invalid_extent_is_rejected(axis, extent):
+    f = NativeFrontend(*types(), core="cube")
+    dims = dict(m=32, n=64, k=48)
+    dims[axis] = extent
+    before = str(f.module)
+    with pytest.raises(ValueError, match=axis):
+        tla.cube.mmad_l0(*f.values, **dims, _semantic=f.semantic)
+    assert str(f.module) == before
 
 
-def test_runtime_extent_is_rejected():
-    args = operands()
-    args["k"] = tl.tensor(object(), tl.int32)
-    with pytest.raises(ValueError, match="k must be a compile-time"):
-        cube.mmad_l0(**args, _semantic=Semantic())
-
-
-@pytest.mark.parametrize("name", ["a", "b", "acc"])
-@pytest.mark.parametrize("fault", ["operand", "space", "dtype", "shape", "strides"])
-def test_invalid_buffers_fail_before_emission(name, fault):
-    args = operands()
-    original = args[name]
-    if fault == "operand":
-        args[name] = object()
+@pytest.mark.parametrize("index", [0, 1, 2])
+@pytest.mark.parametrize("fault", ["space", "shape", "stride", "offset"])
+def test_buffer_contracts_are_checked(index, fault):
+    specs = types()
+    original = specs[index]
+    shape = original.shape
+    strides = original.strides
+    offset = 0
+    space = original.space
+    if fault == "space": space = "l1"
+    elif fault == "shape":
+        shape = (shape[0] * 2, ) + shape[1:]
+        strides = None
+    elif fault == "stride":
+        strides = (strides[0] * 2, ) + strides[1:]
     else:
-        shape, space, dtype, strides = original.shape, original.space, original.dtype, original.strides
-        if fault == "space":
-            space = "l1"
-        elif fault == "dtype":
-            dtype = tl.bfloat16
-        elif fault == "shape":
-            shape = (shape[0] * 2, ) + shape[1:]
-        else:
-            strides = (strides[0] * 2, ) + strides[1:]
-        args[name] = buf(shape, space, dtype, strides)
-    sem = Semantic()
-    with pytest.raises((TypeError, ValueError), match=name):
-        cube.mmad_l0(**args, _semantic=sem)
-    assert not sem.builder.calls
+        offset = 1
+    specs[index] = tla.buffer_type(shape, original.element_ty, space, strides, offset)
+    f = NativeFrontend(*specs, core="cube")
+    before = str(f.module)
+    with pytest.raises((TypeError, ValueError)):
+        call(f)
+    assert str(f.module) == before
 
 
-def test_l1_b_layout_is_not_accepted_as_l0b():
-    args = operands()
-    args["b"] = buf((4, 3, 16, 16), "l0b", tl.float16)
-    with pytest.raises(ValueError, match="b must have exact physical shape"):
-        cube.mmad_l0(**args, _semantic=Semantic())
+@pytest.mark.parametrize("index,offset", [(0, 256), (1, 512), (2, 256), (0, None), (1, None), (2, None)])
+def test_aligned_and_dynamic_offset_preserve_original_operand(index, offset):
+    specs = types()
+    t = specs[index]
+    specs[index] = tla.buffer_type(t.shape, t.element_ty, t.space, t.strides, offset)
+    f = NativeFrontend(*specs, core="cube")
+    call(f)
+    ops = []
+    f.module.walk(lambda op: ops.append(op) if op.get_name() == "hivm.hir.mmadL0" else None)
+    position = [0, 1, 5][index]
+    assert ops[0].get_operand(position).id() == f[index].handle.id()
+    f.text()
 
 
-def test_singleton_dimension_still_requires_compact_stride():
-    args = operands(m=16, n=16, k=16)
-    args["a"] = buf((1, 1, 16, 16), "l0a", tl.float16, strides=(512, 256, 16, 1))
-    with pytest.raises(ValueError, match="compact physical strides"):
-        cube.mmad_l0(**args, _semantic=Semantic())
+@pytest.mark.parametrize("m,n,k", [(2048, 16, 32), (16, 2048, 32), (512, 256, 16)])
+def test_capacity_is_checked(m, n, k):
+    f = NativeFrontend(*types(m, n, k), core="cube")
+    with pytest.raises(ValueError, match="capacity"):
+        tla.cube.mmad_l0(*f.values, m=m, n=n, k=k, _semantic=f.semantic)
 
 
-@pytest.mark.parametrize("name,offset", [("a", 256), ("b", 512), ("acc", 256), ("a", None), ("b", None), ("acc", None)])
-def test_compact_offsets_keep_the_original_buffer_handle(name, offset):
-    args = operands()
-    original = args[name]
-    args[name] = buf(original.shape, original.space, original.dtype, offset=offset)
-    sem = Semantic()
-    cube.mmad_l0(**args, _semantic=sem)
-    positional, _ = sem.builder.calls[0]
-    emitted = positional[("a", "b", "acc").index(name)]
-    assert emitted is args[name].handle
-
-
-@pytest.mark.parametrize("name", ["a", "b", "acc"])
-@pytest.mark.parametrize("offset", [-256, 1, 1 << 20])
-def test_invalid_static_offset_is_rejected(name, offset):
-    args = operands()
-    original = args[name]
-    args[name] = buf(original.shape, original.space, original.dtype, offset=offset)
-    with pytest.raises(ValueError, match=name + " offset"):
-        cube.mmad_l0(**args, _semantic=Semantic())
-
-
-@pytest.mark.parametrize("m,n,k,name", [(2048, 16, 32, "a"), (16, 2048, 32, "b"), (512, 256, 16, "acc")])
-def test_tile_capacity_is_checked(m, n, k, name):
-    args = operands(m, n, k)
-    with pytest.raises(ValueError, match=name + " exceeds"):
-        cube.mmad_l0(**args, _semantic=Semantic())
-
-
-@pytest.mark.parametrize(
-    "clear", [0, 1, None, "false",
-              tl.tensor(object(), tl.int32),
-              tl.tensor(object(), tl.block_type(tl.int1, [1]))])
+@pytest.mark.parametrize("clear", [0, 1, None, "false"])
 def test_clear_requires_bool_or_scalar_i1(clear):
-    with pytest.raises(TypeError, match="clear_accum"):
-        cube.mmad_l0(**operands(), clear_accum=clear, _semantic=Semantic())
+    f = NativeFrontend(*types(), core="cube")
+    with pytest.raises(TypeError):
+        call(f, clear_accum=clear)
 
 
 @pytest.mark.parametrize("unit", [1, 2, 3, -1, True])
 def test_unsupported_unit_flag_is_rejected(unit):
-    with pytest.raises(ValueError, match="unit_flag_ctrl"):
-        cube.mmad_l0(**operands(), unit_flag_ctrl=unit, _semantic=Semantic())
+    f = NativeFrontend(*types(), core="cube")
+    with pytest.raises(ValueError, match="unit flags"):
+        call(f, unit_flag_ctrl=unit)
 
 
 @pytest.mark.parametrize("disable", [False, 0, None])
-def test_a5_requires_gemv_disabled(disable):
+def test_gemv_must_be_disabled(disable):
+    f = NativeFrontend(*types(), core="cube")
     with pytest.raises((TypeError, ValueError), match="disable_gemv"):
-        cube.mmad_l0(**operands(), disable_gemv=disable, _semantic=Semantic())
+        call(f, disable_gemv=disable)

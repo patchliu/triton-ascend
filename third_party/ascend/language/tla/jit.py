@@ -34,7 +34,9 @@ class TLASTSource(ASTSource):
         return {"_frontend_kind": "tla"}
 
     def hash(self):
-        return sha256(f"tla:{super().hash()}".encode()).hexdigest()
+        from ._npuir import cache_key
+
+        return sha256(f"tla:{super().hash()}:{cache_key()}".encode()).hexdigest()
 
     def make_ir(self, target, options, codegen_fns, module_map, context):
         from triton.language.extra.tla.compiler import ast_to_ttir

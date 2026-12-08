@@ -81,8 +81,8 @@ def check_param_contracts():
     text = route_ir("ub", "l1", None, "ub_l1")
     assert "hivm.hir.copy " in text
     errors = [("l1", "fb", tla.CopyL12FBParams(), "fb", "no L1->FixBUF"),
-              ("gm", "l1", tla.LoadGM2UBParams(), "l1", "expected LoadGM2L1Params"),
-              ("gm", "ub", None, "ub_l1", "DMA interface expects")]
+              ("gm", "l1", tla.LoadGM2UBParams(), "l1", "params must be LoadGM2L1Params"),
+              ("gm", "ub", None, "ub_l1", "TLA DMA requires")]
     for src, dst, p, name, message in errors:
         with pytest.raises(Exception, match=message):
             route_ir(src, dst, p, name)
@@ -310,7 +310,7 @@ def check_l12l0_contracts():
         for bad_shape in malformed:
             for bad_dst in (False, True):
                 for transpose in (False, True):
-                    with pytest.raises(Exception, match="physical views require inner dimensions"):
+                    with pytest.raises(Exception, match=r"physical views require \(16, C0\) inner dimensions"):
                         route_ir("l1", "l0a", tla.CopyL1ToL0Params(transpose), "l0", dtype,
                                  bad_shape if not bad_dst else physical, bad_shape if bad_dst else physical)
     for to_b in (False, True):
@@ -330,7 +330,7 @@ def check_l12l0_contracts():
         compile_offline(route, {**sig, "dst": tla.buffer_type(shape, tl.bfloat16, "l0a")}, {"P": None, "ROUTE": "l0"})
     with pytest.raises(Exception, match="matching"):
         route_ir("l1", "l0a", None, "l0", tl.int32, shape, shape)
-    with pytest.raises(Exception, match="DMA interface expects"):
+    with pytest.raises(Exception, match="TLA DMA requires"):
         route_ir("ub", "l0a", None, "l0", src_shape=shape, dst_shape=shape)
     with pytest.raises(Exception, match="compile-time bool"):
         route_ir("l1", "l0a", tla.CopyL1ToL0Params(is_transpose=1), "l0")

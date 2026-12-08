@@ -60,9 +60,9 @@ def test_ir(case, output_dir=None):
     ({"mode": "enable_nd2nz"}, "mode must be a compile-time LoadGM2L1Mode"),
     ({"mode": True}, "mode must be a compile-time LoadGM2L1Mode"),
     ({"mode": None}, "mode must be a compile-time LoadGM2L1Mode"),
-    ({"l2_cache_ctrl": True}, "l2_cache_ctrl must be a compile-time integer or None"),
-    ({"l2_cache_ctrl": 1.0}, "l2_cache_ctrl must be a compile-time integer or None"),
-    ({"l2_cache_ctrl": "4"}, "l2_cache_ctrl must be a compile-time integer or None"),
+    ({"l2_cache_ctrl": True}, "l2_cache_ctrl must be a compile-time i32 integer"),
+    ({"l2_cache_ctrl": 1.0}, "l2_cache_ctrl must be a compile-time i32 integer"),
+    ({"l2_cache_ctrl": "4"}, "l2_cache_ctrl must be a compile-time i32 integer"),
     ({"l2_cache_ctrl": -1}, "l2_cache_ctrl must be between 0 and 4"),
     ({"l2_cache_ctrl": 5}, "l2_cache_ctrl must be between 0 and 4"),
 ])

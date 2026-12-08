@@ -115,7 +115,7 @@ from .aux_ops import annotate_multi_buffer, assume
 
 from . import math
 from .math import compensated_rstd, truncmod, sqrt
-from .debug import device_assert, device_print
+from .debug import device_print
 
 # SIMD vector-register ops.  ``simd`` is exported as a module so its ``cast``
 # (ave.hir.vextf) does not shadow unrelated top-level names.
@@ -232,7 +232,6 @@ __all__ = [
     "compensated_rstd",
     "truncmod",
     "sqrt",
-    "device_assert",
     "device_print",
 
     # aux ops

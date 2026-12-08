@@ -26,21 +26,16 @@ buffer rotation requires compiler-managed intra-core synchronization. Automatic 
 synchronization and buffer rotation. SIMD memory barriers are managed separately.
 """
 
+from ._npuir import npuir
+
 import enum
 
-from triton.language.core import builtin, _unwrap_if_constexpr, tensor, int64
+from triton.language.core import builtin, _unwrap_if_constexpr
 
 __all__ = [
     "barrier", "set_flag", "wait_flag", "sync_all", "block_set_flag", "block_wait_flag", "mutex_lock", "mutex_unlock",
     "sub_block_id", "MODE", "PIPE"
 ]
-
-# Hardware ID bounds. The C++ builder further narrows the INTRA upper bound
-# to 15 when the enclosing core is Vector.
-MAX_EVENT_ID = 7
-MAX_BLOCK_FLAG_ID = 15
-MAX_INTRA_FLAG_ID = 31
-MAX_BUFFER_ID = 31
 
 
 class MODE(enum.Enum):
@@ -87,64 +82,22 @@ class PIPE(enum.Enum):
     PIPE_ALL = ALL
 
 
-def _pipe(pipe):
-    """Convert a compile-time pipeline enum to its backend spelling."""
-    pipe = _unwrap_if_constexpr(pipe)
-    if not isinstance(pipe, PIPE):
-        raise TypeError("pipe must be a compile-time tla.sync.PIPE enum member")
-    return pipe.value
-
-
-def _integer(value, name, max_value):
-    """Check a compile-time integer lies in the hardware range [0, max_value]."""
-    value = _unwrap_if_constexpr(value)
-    if type(value) is not int:
-        raise TypeError(f"{name} must be a compile-time integer")
-    if not 0 <= value <= max_value:
-        raise ValueError(f"{name} must be in [0, {max_value}], got {value}")
-    return value
-
-
-def _id(value, name, max_value, semantic):
-    """Preserve static IDs; normalize runtime scalar integer IDs to i64.
-
-    Runtime values must obey the same hardware bounds as constants. No
-    runtime range check or clamping is inserted into synchronization code.
-    """
-    value = _unwrap_if_constexpr(value)
-    if isinstance(value, tensor):
-        if value.type.is_block() or not value.dtype.is_int() or value.dtype.is_bool():
-            raise TypeError(f"{name} must be an integer scalar (not bool)")
-        return semantic.cast(value, int64).handle
-    return _integer(value, name, max_value)
-
-
-def _mode(mode):
-    """Convert a compile-time block mode enum to its backend value."""
-    mode = _unwrap_if_constexpr(mode)
-    if not isinstance(mode, MODE):
-        raise TypeError("mode must be a compile-time tla.sync.MODE enum member")
-    return mode.value
-
-
-@builtin
+@npuir
 def barrier(pipe, _semantic=None):
     """Wait for all preceding instructions on a pipeline."""
-    _semantic.builder.create_tla_barrier(_pipe(pipe))
+    ...
 
 
-@builtin
+@npuir
 def set_flag(pipe1, pipe2, event_id, _semantic=None):
     """Signal completion from producer ``pipe1`` to consumer ``pipe2``."""
-    _semantic.builder.create_tla_set_flag(_pipe(pipe1), _pipe(pipe2), _id(event_id, "event_id", MAX_EVENT_ID,
-                                                                          _semantic))
+    ...
 
 
-@builtin
+@npuir
 def wait_flag(pipe1, pipe2, event_id, _semantic=None):
     """Consume the event sent from producer ``pipe1`` to consumer ``pipe2``."""
-    _semantic.builder.create_tla_wait_flag(_pipe(pipe1), _pipe(pipe2), _id(event_id, "event_id", MAX_EVENT_ID,
-                                                                           _semantic))
+    ...
 
 
 @builtin
@@ -161,7 +114,7 @@ def sync_all(mode, _semantic=None):
     _semantic.builder.create_tla_sync_all(mode)
 
 
-@builtin
+@npuir
 def block_set_flag(mode, pipe, flagid, _semantic=None):
     """Signal a logical cross-core flag or a physical intra-block counter.
 
@@ -189,12 +142,10 @@ def block_set_flag(mode, pipe, flagid, _semantic=None):
         With ``INTRA``, explicitly arrange the matching peer/subcore wait;
         no partner access at ``flagid + 16`` is added automatically.
     """
-    mode = _mode(mode)
-    max_flag_id = MAX_INTRA_FLAG_ID if mode == MODE.INTRA.value else MAX_BLOCK_FLAG_ID
-    _semantic.builder.create_tla_block_set_flag(mode, _pipe(pipe), _id(flagid, "flagid", max_flag_id, _semantic))
+    ...
 
 
-@builtin
+@npuir
 def block_wait_flag(mode, pipe, flagid, _semantic=None):
     """Wait for a logical cross-core flag or a physical intra-block counter.
 
@@ -219,21 +170,10 @@ def block_wait_flag(mode, pipe, flagid, _semantic=None):
         ``INTRA`` waits on one physical counter and does not implicitly
         access ``flagid + 16`` on Cube.
     """
-    mode = _mode(mode)
-    max_flag_id = MAX_INTRA_FLAG_ID if mode == MODE.INTRA.value else MAX_BLOCK_FLAG_ID
-    _semantic.builder.create_tla_block_wait_flag(mode, _pipe(pipe), _id(flagid, "flagid", max_flag_id, _semantic))
+    ...
 
 
-def _buffer_sync_args(bufid, pipe, mode, semantic):
-    bufid = _id(bufid, "bufid", MAX_BUFFER_ID, semantic)
-    pipe = _pipe(pipe)
-    nonblocking = _unwrap_if_constexpr(mode)
-    if type(nonblocking) is not bool:
-        raise TypeError("mode must be a compile-time bool")
-    return bufid, pipe, nonblocking
-
-
-@builtin
+@npuir
 def mutex_lock(bufid, pipe, mode=False, _semantic=None):
     """Acquire an Ascend950 buffer synchronization token (``hivm.hir.get_buf``).
 
@@ -259,10 +199,10 @@ def mutex_lock(bufid, pipe, mode=False, _semantic=None):
         Runtime IDs are cast to ``int64`` without bounds checks or clamping.
         This is a hardware pipeline token, not a host-side Python mutex.
     """
-    _semantic.builder.create_tla_mutex_lock(*_buffer_sync_args(bufid, pipe, mode, _semantic))
+    ...
 
 
-@builtin
+@npuir
 def mutex_unlock(bufid, pipe, mode=False, _semantic=None):
     """Release an Ascend950 buffer token (``hivm.hir.rls_buf``).
 
@@ -283,10 +223,19 @@ def mutex_unlock(bufid, pipe, mode=False, _semantic=None):
         inserted. Arrange the release as part of the token protocol used by
         :func:`mutex_lock`.
     """
-    _semantic.builder.create_tla_mutex_unlock(*_buffer_sync_args(bufid, pipe, mode, _semantic))
+    ...
 
 
-@builtin
+@npuir
 def sub_block_id(_semantic=None):
     """Index of the current AIV sub-block within its associated Cube block."""
-    return tensor(_semantic.builder.create_tla_get_sub_block_idx(), int64)
+    ...
+
+
+MAX_EVENT_ID = 7
+
+MAX_BLOCK_FLAG_ID = 15
+
+MAX_INTRA_FLAG_ID = 31
+
+MAX_BUFFER_ID = 31

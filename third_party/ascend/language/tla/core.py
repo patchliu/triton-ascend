@@ -94,8 +94,6 @@ def _normalize_space(space):
     space = tl._unwrap_if_constexpr(space)
     if isinstance(space, AddressSpace):
         space = space.value
-    if space in ("l0a_sf", "l0b_sf"):
-        raise NotImplementedError(f"{space} requires a backend-defined scale-factor buffer mapping")
     if space not in SPACES:
         raise ValueError(f"unsupported buffer space: {space}")
     return space

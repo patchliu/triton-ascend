@@ -5,13 +5,14 @@ local configuration with ``p: tl.constexpr = tla.LoadGM2UBParams(...)``. Scalar
 operand fields may contain runtime scalar tensors; attribute fields are static.
 Shape, dtype and hardware restrictions are checked by the backend verifier.
 """
+
+from ._npuir import npuir
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 
-from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
-                                  float8e4nv, float8e5, _unwrap_if_constexpr)
+from triton.language.core import builtin, float8e4nv, float8e5, _unwrap_if_constexpr
 from ._decorator import experimental
-from .core import buffer, _row_major_strides
+from .core import buffer
 
 
 def _is_fp8_buffer(value):
@@ -146,61 +147,6 @@ class FixpipePreReluMode(Enum):
     NORMAL_RELU = "NORMAL_RELU"
     LEAKY_RELU = "LEAKY_RELU"
     P_RELU = "P_RELU"
-
-
-def _buffers(src, dst):
-    if not isinstance(src, buffer) or not isinstance(dst, buffer):
-        raise TypeError("TLA DMA expects two tla.buffer operands")
-
-
-def _enum_attr(value, enum, mnemonic, semantic):
-    value = _unwrap_if_constexpr(value)
-    if value is None:
-        return None
-    if not isinstance(value, enum):
-        raise TypeError(f"expected {enum.__name__}, got {value!r}")
-    return semantic.builder.parse_attr(f"#hivm.{mnemonic}<{value.value}>")
-
-
-def _integer(value, name, bits=64):
-    value = _unwrap_if_constexpr(value)
-    if type(value) is not int or not -(2**(bits - 1)) <= value < 2**(bits - 1):
-        raise ValueError(f"{name} must be a compile-time i{bits} integer")
-    return value
-
-
-def _boolean(value, name):
-    value = _unwrap_if_constexpr(value)
-    if type(value) is not bool:
-        raise TypeError(f"{name} must be a compile-time bool")
-    return value
-
-
-def _scalar(value, semantic, dtype=None):
-    value = _unwrap_if_constexpr(value)
-    if value is None:
-        return None
-    result = semantic.to_tensor(value)
-    if result.shape:
-        raise TypeError("DMA scalar operands must be scalar values")
-    if dtype is not None:
-        result = semantic.cast(result, dtype)
-    elif not result.dtype.is_int():
-        raise TypeError("DMA index operands must be integers")
-    return result.handle
-
-
-def _unit_flag_args(control, group_id):
-    """Unwrap static inputs; native op builders encode the HIVM attributes."""
-    control = _unwrap_if_constexpr(control)
-    if control is not None:
-        if isinstance(control, UnitFlagMode):
-            control = control.value
-        control = _integer(control, "unit_flag_ctrl", bits=32)
-    group_id = _unwrap_if_constexpr(group_id)
-    if group_id is not None:
-        group_id = _integer(group_id, "unit_flag_group_id")
-    return control, group_id
 
 
 @dataclass(frozen=True)
@@ -396,22 +342,7 @@ class FixpipeL0C2UBParams:
     unit_flag_group_id: int = None
 
 
-def _params(value, cls):
-    value = _unwrap_if_constexpr(value)
-    if value is None:
-        return cls()
-    if type(value) is not cls:
-        raise TypeError(f"expected {cls.__name__}, got {type(value).__name__}")
-    return value
-
-
-def _route(src, dst, spaces):
-    _buffers(src, dst)
-    if (src.space, dst.space) not in spaces:
-        raise ValueError(f"DMA interface expects {spaces}, got {(src.space, dst.space)}")
-
-
-@builtin
+@npuir
 def load_gm_to_ub(src, dst, params=None, _semantic=None):
     """Loads global memory into UB using ``hivm.hir.load``.
 
@@ -435,17 +366,10 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
         tile = tla.alloc((16, 32), tl.float16)
         tla.load_gm_to_ub(tla.view(X, (16, 32)), tile)
     """
-    _route(src, dst, (("gm", "ub"), ))
-    p = _params(params, LoadGM2UBParams)
-    l2_cache_ctrl = _unwrap_if_constexpr(p.l2_cache_ctrl)
-    if l2_cache_ctrl is None:
-        l2_cache_ctrl = L2CachePolicy.NORMAL_FV
-    # Keep the public cache control independent of HIVM attribute names.
-    eviction = _enum_attr(l2_cache_ctrl, L2CachePolicy, "eviction_policy", _semantic)
-    _semantic.builder.create_tla_load(src.handle, dst.handle, eviction)
+    ...
 
 
-@builtin
+@npuir
 def store_ub_to_gm(src, dst, _semantic=None):
     """Stores UB data to global memory using ``hivm.hir.store``.
 
@@ -463,12 +387,11 @@ def store_ub_to_gm(src, dst, _semantic=None):
         synchronize their completion, then explicitly reset the mode with
         ``AtomicKind.NONE``.
     """
-    _route(src, dst, (("ub", "gm"), ))
-    _semantic.builder.create_tla_store(src.handle, dst.handle)
+    ...
 
 
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
-@builtin
+@npuir
 def load_gm_to_l1(src, dst, params=None, _semantic=None):
     """Loads GM data into L1 with ND-to-NZ conversion using ``hivm.hir.nd2nz``.
 
@@ -494,27 +417,10 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
         describe the same logical tile in their respective layouts. The
         backend checks dtype and layout alignment.
     """
-    _route(src, dst, (("gm", "l1"), ))
-    if (_is_fp8_buffer(src) or _is_fp8_buffer(dst)) and (len(dst.shape) != 4 or dst.shape[-1] != 32):
-        raise ValueError("tla.load_gm_to_l1 FP8 requires a 4-D NZ destination with last dimension 32")
-    p = _params(params, LoadGM2L1Params)
-    mode = _unwrap_if_constexpr(p.mode)
-    if not isinstance(mode, LoadGM2L1Mode):
-        raise TypeError("mode must be a compile-time LoadGM2L1Mode")
-    if mode is not LoadGM2L1Mode.ENABLE_ND2NZ:
-        raise ValueError("unsupported GM-to-L1 transfer mode")
-    cache = _unwrap_if_constexpr(p.l2_cache_ctrl)
-    attrs = {}
-    if cache is not None:
-        if type(cache) is not int:
-            raise TypeError("l2_cache_ctrl must be a compile-time integer or None")
-        if not 0 <= cache <= 4:
-            raise ValueError("l2_cache_ctrl must be between 0 and 4")
-        attrs["l2_cache_mode"] = _semantic.builder.get_int32_attr(cache)
-    _semantic.builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
+    ...
 
 
-@builtin
+@npuir
 def load_gm_to_l1_mx_scale(src, dst, params=None, _semantic=None):
     """Loads an MX E8M0 scale tensor into L1 using ``hivm.hir.load_scale``.
 
@@ -540,13 +446,10 @@ def load_gm_to_l1_mx_scale(src, dst, params=None, _semantic=None):
         be contiguous along the ``K // 32`` axis. The backend checks the
         dtype, rank and alignment of both operands.
     """
-    _route(src, dst, (("gm", "l1"), ))
-    if _unwrap_if_constexpr(params) is not None:
-        raise TypeError("tla.load_gm_to_l1_mx_scale takes no configuration")
-    _semantic.builder.create_hivm_load_mx_scale(src.handle, dst.handle, is_transposed=False)
+    ...
 
 
-@builtin
+@npuir
 def copy_ub_to_l1(src, dst, *, _semantic=None):
     """Copies UB data into L1 using ``hivm.hir.copy``.
 
@@ -566,11 +469,10 @@ def copy_ub_to_l1(src, dst, *, _semantic=None):
         aligned, and the transfer must stay within each allocation.
         Synchronize the handoff from the Vector scope to the Cube scope.
     """
-    _route(src, dst, (("ub", "l1"), ))
-    _semantic.builder.create_tla_copy(src.handle, dst.handle, {})
+    ...
 
 
-@builtin
+@npuir
 def copy_l1_to_ub(src, dst, *, _semantic=None):
     """Copies L1 NZ data into UB ND layout using ``hivm.hir.l12ub``.
 
@@ -593,11 +495,10 @@ def copy_l1_to_ub(src, dst, *, _semantic=None):
         destination row stride must be 32-byte aligned. Accesses must
         stay within each allocation.
     """
-    _route(src, dst, (("l1", "ub"), ))
-    _semantic.builder.create_tla_l12ub(src.handle, dst.handle)
+    ...
 
 
-@builtin
+@npuir
 def copy_l1_to_bt(src, dst, params=None, _semantic=None):
     """Copies L1 data into the bias buffer using ``hivm.hir.l12bt``.
 
@@ -618,10 +519,7 @@ def copy_l1_to_bt(src, dst, params=None, _semantic=None):
         ``"bt"`` address space does not imply support for allocating it with
         ``tla.alloc``. Backend layout and dtype restrictions still apply.
     """
-    _route(src, dst, (("l1", "bt"), ))
-    p = _params(params, CopyL12BTParams)
-    n = src.shape[-1] if _unwrap_if_constexpr(p.n) is None else p.n
-    _semantic.builder.create_tla_l12bt(src.handle, dst.handle, _scalar(n, _semantic))
+    ...
 
 
 @builtin
@@ -642,12 +540,17 @@ def copy_l1_to_fb(src, dst, params=None, _semantic=None):
         This interface does not currently emit a copy or return a result.
         Constructing ``CopyL12FBParams`` does not make the route available.
     """
-    _route(src, dst, (("l1", "fb"), ))
-    _params(params, CopyL12FBParams)
+    if not isinstance(src, buffer) or not isinstance(dst, buffer):
+        raise TypeError("TLA DMA expects two tla.buffer operands")
+    if (src.space, dst.space) != ("l1", "fb"):
+        raise ValueError(f"DMA interface expects L1->FixBUF, got {(src.space, dst.space)}")
+    params = _unwrap_if_constexpr(params)
+    if params is not None and type(params) is not CopyL12FBParams:
+        raise TypeError(f"expected CopyL12FBParams, got {type(params).__name__}")
     raise NotImplementedError("PR #4403 has no L1->FixBUF DMA op; mapping requires backend review")
 
 
-@builtin
+@npuir
 def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     """Copies L1 data into L0A/L0B using ``hivm.hir.l12l0``.
 
@@ -685,43 +588,10 @@ def copy_l1_to_l0(src, dst, params=None, _semantic=None):
         src_tile = tla.subview(src, (0, ki * L0_K), (M, L0_K))
         tla.copy_l1_to_l0(src_tile, dst_tile)
     """
-    _route(src, dst, (("l1", "l0a"), ("l1", "l0b")))
-    p = _params(params, CopyL1ToL0Params)
-    transpose = _boolean(p.is_transpose, "is_transpose")
-    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32):
-        raise TypeError("copy_l1_to_l0 requires matching float16, bfloat16 or float32 types")
-    c0 = 256 // src.dtype.primitive_bitwidth
-    for view in (src, dst):
-        if len(view.shape) not in (2, 4):
-            raise ValueError("copy_l1_to_l0 requires static logical rank-2 or physical rank-4 views")
-        if len(view.shape) == 4 and view.shape[-2:] != (16, c0):
-            raise ValueError(f"copy_l1_to_l0 physical views require inner dimensions (16, {c0})")
-    _semantic.builder.create_tla_l12l0(src.handle, dst.handle, is_transposed=transpose)
+    ...
 
 
-def _fixpipe(src, dst, p, semantic):
-    attrs = {
-        "dma_mode": _enum_attr(p.dma_mode, FixpipeDMAMode, "dma_mode", semantic),
-        "pre_quant": _enum_attr(p.pre_quant, FixpipePreQuantMode, "fixpipe_pre_quant_mode", semantic),
-        "pre_relu": _enum_attr(p.pre_relu, FixpipePreReluMode, "fixpipe_pre_relu_mode", semantic),
-    }
-    if isinstance(p, FixpipeL0C2UBParams):
-        dual = _unwrap_if_constexpr(p.dual_dst_mode)
-        # Native single-target lowering selects sub_block_idx only when the
-        # optional dual-mode attribute is absent; NO_DUAL is its default.
-        if dual != FixpipeDualDstMode.NO_DUAL:
-            attrs["dual_dst_mode"] = _enum_attr(dual, FixpipeDualDstMode, "fixpipe_dual_dst_mode", semantic)
-        attrs["sub_block_idx"] = _enum_attr(p.sub_block_idx, FixpipeSubBlock, "fixpipe_sub_block", semantic)
-    if isinstance(p, FixpipeL0C2L1Params):
-        attrs["channel_split"] = semantic.builder.get_bool_attr(_boolean(p.channel_split, "channel_split"))
-        attrs["c0_pad_en"] = semantic.builder.get_bool_attr(_boolean(p.c0_pad_en, "c0_pad_en"))
-    unit_flag_ctrl, unit_flag_group_id = _unit_flag_args(p.unit_flag_ctrl, p.unit_flag_group_id)
-    semantic.builder.create_tla_fixpipe(src.handle, dst.handle, attrs,
-                                        quant_scale=_scalar(p.quant_scale, semantic, float32),
-                                        unit_flag_ctrl=unit_flag_ctrl, unit_flag_group_id=unit_flag_group_id)
-
-
-@builtin
+@npuir
 def store_l0c_to_gm(src, dst, params=None, _semantic=None):
     """Stores the L0C accumulator to GM using ``hivm.hir.fixpipe``.
 
@@ -744,11 +614,10 @@ def store_l0c_to_gm(src, dst, params=None, _semantic=None):
         the fractal layout. Dtype conversion is controlled by ``pre_quant``;
         the backend checks the destination layout, dtype and alignment.
     """
-    _route(src, dst, (("l0c", "gm"), ))
-    _fixpipe(src, dst, _params(params, FixpipeL0C2GMParams), _semantic)
+    ...
 
 
-@builtin
+@npuir
 def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
     """Copies the L0C accumulator to UB using ``hivm.hir.fixpipe``.
 
@@ -774,26 +643,10 @@ def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
         For four-dimensional NZ2NZ, a statically known destination block
         stride must fit in 16 bits (up to 4080 rows for 16-element blocks).
     """
-    _route(src, dst, (("l0c", "ub"), ))
-    p = _params(params, FixpipeL0C2UBParams)
-    mode = _unwrap_if_constexpr(p.dma_mode)
-    if not isinstance(mode, FixpipeDMAMode):
-        raise TypeError("tla.copy_l0c_to_ub requires dma_mode to be a FixpipeDMAMode")
-    if mode == FixpipeDMAMode.NZ2NZ:
-        if len(dst.shape) != 4:
-            raise ValueError("tla.copy_l0c_to_ub with NZ2NZ requires a 4D blocked destination; "
-                             "select NZ2ND for a 2D row-major destination")
-        _, m1, m0, _ = dst.shape
-        if len(src.shape) == 4 and m1 is not None and m0 is not None:
-            # RegBase encodes the destination stride as M * 16 elements.
-            dst_stride = m1 * m0 * 16
-            if dst_stride > 65535:
-                raise ValueError(
-                    f"tla.copy_l0c_to_ub NZ2NZ destination block stride {dst_stride} exceeds 65535 elements")
-    _fixpipe(src, dst, p, _semantic)
+    ...
 
 
-@builtin
+@npuir
 def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
     """Copies the L0C accumulator to L1 using ``hivm.hir.fixpipe``.
 
@@ -814,11 +667,10 @@ def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
         alignment. If the result is subsequently copied to UB, synchronize
         with the Vector consumer and respect UB sub-block ownership.
     """
-    _route(src, dst, (("l0c", "l1"), ))
-    _fixpipe(src, dst, _params(params, FixpipeL0C2L1Params), _semantic)
+    ...
 
 
-@builtin
+@npuir
 def set_ctrl(enable, idx, _semantic=None):
     """Sets or clears a hardware CTRL bit using ``hivm.hir.set_ctrl``.
 
@@ -835,16 +687,10 @@ def set_ctrl(enable, idx, _semantic=None):
         not a named mode enum. The previous state is not automatically restored.
         For example, ``tla.set_ctrl(False, 48)`` emits a clear of CTRL bit 48.
     """
-    _semantic.builder.create_tla_set_ctrl(_boolean(enable, "enable"), _integer(idx, "idx"))
+    ...
 
 
-@builtin
+@npuir
 def set_atomic(kind, dtype, _semantic=None):
     """Set the atomic mode for following GM stores; use NONE to reset it."""
-    kind = _unwrap_if_constexpr(kind)
-    dtype = _unwrap_if_constexpr(dtype)
-    if not isinstance(kind, AtomicKind):
-        raise ValueError("set_atomic kind must be AtomicKind.NONE, ADD, MAX, or MIN")
-    if not isinstance(dtype, triton_dtype) or dtype not in (float32, float16, bfloat16, int8, int16, int32):
-        raise ValueError("set_atomic dtype must be tl.float32, float16, bfloat16, int8, int16, or int32")
-    _semantic.builder.create_tla_set_atomic(kind.value, dtype.to_ir(_semantic.builder))
+    ...

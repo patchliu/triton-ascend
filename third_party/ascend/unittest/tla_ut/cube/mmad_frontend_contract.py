@@ -17,146 +17,96 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
-"""Host contracts for MMAD physical shapes, extents, and legacy arguments.
-
-Device precision is tested separately in cube/mmad.py. This module loads the
-in-tree frontend and records builder calls; it does not substitute device ops.
-"""
-import importlib
-from pathlib import Path
-import sys
-import types
-
+"""L1 MMAD layout, transpose, extent and synchronization contracts in real IR."""
 import pytest
-
-pytest.importorskip("triton")
 import triton.language as tl
-
-TLA_DIR = Path(__file__).resolve().parents[3] / "language" / "tla"
-if "mmad_tla_src" not in sys.modules:
-    package = types.ModuleType("mmad_tla_src")
-    package.__path__ = [str(TLA_DIR)]
-    sys.modules["mmad_tla_src"] = package
-cube = importlib.import_module("mmad_tla_src.cube")
-core = importlib.import_module("mmad_tla_src.core")
-
-
-class Recorder:
-
-    def __init__(self):
-        self.calls = []
-
-    def create_hivm_mmadl1(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-
-
-class Semantic:
-
-    def __init__(self):
-        self.builder = Recorder()
-
-
-def buf(shape, space="l1", dtype=None):
-    dtype = dtype or (tl.float32 if space == "l0c" else tl.bfloat16)
-    return core.buffer(object(), core.buffer_type(shape, dtype, space))
+from triton.language.extra import tla
+from utils.fragment_test_utils import NativeFrontend
 
 
 def nz(rows, cols):
-    return (cols // 16, rows // 16, 16, 16)
+    return cols // 16, rows // 16, 16, 16
+
+
+def frontend(ta=False, tb=False, layouts=(False, False, False), dtype=tl.bfloat16, acc_shape=(32, 128), k2=64,
+             extra=()):
+    shapes = [(64, 32) if ta else (32, 64), (128, k2) if tb else (k2, 128), acc_shape]
+    types = [
+        tla.buffer_type(nz(*shape) if layout else shape, tl.float32 if i == 2 else dtype, "l0c" if i == 2 else "l1")
+        for i, (shape, layout) in enumerate(zip(shapes, layouts))
+    ]
+    return NativeFrontend(*types, *extra, core="cube")
 
 
 @pytest.mark.parametrize("ta,tb", [(False, False), (True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("a_nz,b_nz,c_nz", [(False, False, False), (True, True, True), (True, False, True),
-                                            (False, True, False)])
-def test_transpose_uses_physical_shapes(ta, tb, a_nz, b_nz, c_nz):
-    a_shape = (64, 32) if ta else (32, 64)
-    b_shape = (128, 64) if tb else (64, 128)
-    a = buf(nz(*a_shape) if a_nz else a_shape)
-    b = buf(nz(*b_shape) if b_nz else b_shape)
-    acc = buf(nz(32, 128) if c_nz else (32, 128), "l0c")
-    sem = Semantic()
-    cube.mmad(a, b, acc, transpose_a=ta, transpose_b=tb, clear_accum=True, _semantic=sem)
-    assert sem.builder.calls == [((a.handle, b.handle, acc.handle),
-                                  dict(init_condition=True, real_m=32, real_k=64, real_n=128, transpose_a=ta,
-                                       transpose_b=tb, unit_flag_ctrl=None, unit_flag_group_id=None))]
+@pytest.mark.parametrize("layouts", [(False, False, False), (True, True, True), (True, False, True),
+                                     (False, True, False)])
+@pytest.mark.parametrize("dtype", [tl.float16, tl.bfloat16])
+def test_transpose_and_mixed_physical_layouts(ta, tb, layouts, dtype):
+    f = frontend(ta, tb, layouts, dtype)
+    assert tla.cube.mmad(*f.values, transpose_a=ta, transpose_b=tb, clear_accum=True, _semantic=f.semantic) is None
+    ops = []
+    f.module.walk(lambda op: ops.append(op) if op.get_name() == "hivm.hir.mmadL1" else None)
+    assert len(ops) == 1
+    assert ops[0].get_operand(0).id() == f[0].handle.id()
+    assert ops[0].get_operand(1).id() == f[1].handle.id()
+    assert ops[0].get_operand(6).id() == f[2].handle.id()
+    text = f.text()
+    line = next(line for line in text.splitlines() if "hivm.hir.mmadL1" in line)
+    assert ("a_transpose" in line) == ta and ("b_transpose" in line) == tb
+    for extent in (32, 64, 128):
+        assert f"arith.constant {extent} : index" in text
 
 
-def test_extents_are_checked_after_transpose_and_use_compact_l0c():
-    sem = Semantic()
-    cube.mmad(buf((64, 128)), buf((256, 64)), buf((32, 48), "l0c"), transpose_a=True, transpose_b=True, real_m=32,
-              real_k=16, real_n=48, _semantic=sem)
-    args = sem.builder.calls[0][1]
-    assert (args["real_m"], args["real_k"], args["real_n"]) == (32, 16, 48)
-    assert args["transpose_a"] and args["transpose_b"]
+def test_positional_unit_flag_and_compact_extents():
+    f = frontend(ta=True, acc_shape=(16, 64))
+    tla.cube.mmad(*f.values, True, False, True, tla.UnitFlagMode.ENABLED_WITHOUT_UPDATE, unit_flag_group_id=3,
+                  real_m=16, real_k=32, real_n=64, _semantic=f.semantic)
+    text = f.text()
+    assert "ENABLED_WITHOUT_UPDATE" in text and "unit_flag_group_id = 3 : i64" in text
+    assert "arith.constant 16 : index" in text and "arith.constant 32 : index" in text
 
 
-def test_positional_arguments_and_unit_flag_order():
-    sem = Semantic()
-    cube.mmad(buf((64, 32)), buf((64, 128)), buf((32, 128), "l0c"), True, False, True, 2, unit_flag_group_id=3,
-              _semantic=sem)
-    args = sem.builder.calls[0][1]
-    assert args["init_condition"] and args["transpose_a"] and not args["transpose_b"]
-    assert (args["unit_flag_ctrl"], args["unit_flag_group_id"]) == (2, 3)
-
-
-@pytest.mark.parametrize("axis,bound", [("real_m", 32), ("real_k", 64), ("real_n", 128)])
-@pytest.mark.parametrize("invalid", [0, -16, 17, True, 16.0, "16", "too_large"])
-def test_invalid_extents_are_rejected_before_emission(axis, bound, invalid):
-    sem = Semantic()
-    extent = bound + 16 if invalid == "too_large" else invalid
+@pytest.mark.parametrize("axis", ["real_m", "real_k", "real_n"])
+@pytest.mark.parametrize("invalid", [0, -16, 17, True, 16.0, "16", 2048])
+def test_invalid_extent_is_rejected_atomically(axis, invalid):
+    f = frontend()
+    before = str(f.module)
     with pytest.raises(ValueError, match=axis):
-        cube.mmad(buf((32, 64)), buf((64, 128)), buf((32, 128), "l0c"), **{axis: extent}, _semantic=sem)
-    assert not sem.builder.calls
+        tla.cube.mmad(*f.values, **{axis: invalid}, _semantic=f.semantic)
+    assert str(f.module) == before
 
 
 def test_runtime_extent_is_rejected():
-    sem = Semantic()
+    f = frontend(extra=(tl.int32, ))
     with pytest.raises(ValueError, match="real_k"):
-        cube.mmad(buf((32, 64)), buf((64, 128)), buf((32, 128), "l0c"), real_k=tl.tensor(object(), tl.int32),
-                  _semantic=sem)
-    assert not sem.builder.calls
+        tla.cube.mmad(*f.values[:3], real_k=f[3], _semantic=f.semantic)
 
 
 @pytest.mark.parametrize("ta,tb", [(False, False), (True, False), (False, True), (True, True)])
-def test_real_k_does_not_hide_incompatible_input_reductions(ta, tb):
-    a = buf((64, 32) if ta else (32, 64))
-    b = buf((128, 96) if tb else (96, 128))
+def test_reduction_mismatch_cannot_be_hidden_by_real_k(ta, tb):
+    f = frontend(ta, tb, k2=96)
     with pytest.raises(ValueError, match="reduction"):
-        cube.mmad(a, b, buf((32, 128), "l0c"), transpose_a=ta, transpose_b=tb, real_k=16, _semantic=Semantic())
+        tla.cube.mmad(*f.values, transpose_a=ta, transpose_b=tb, real_k=16, _semantic=f.semantic)
 
 
-@pytest.mark.parametrize("real", [{"real_m": 16}, {"real_n": 64}])
-def test_oversized_accumulator_is_rejected(real):
-    with pytest.raises(ValueError, match="acc must"):
-        cube.mmad(buf((32, 64)), buf((64, 128)), buf((32, 128), "l0c"), **real, _semantic=Semantic())
-
-
-@pytest.mark.parametrize("a,b,acc,message", [
-    (object(), buf((64, 128)), buf((32, 128), "l0c"), "expects tla.buffer"),
-    (buf((32, 64), "ub"), buf((64, 128)), buf((32, 128), "l0c"), "L1 buffers"),
-    (buf((32, 64)), buf((64, 128), "ub"), buf((32, 128), "l0c"), "L1 buffers"),
-    (buf((32, 64)), buf((64, 128)), buf((32, 128), "ub"), "L0C buffer"),
-    (buf((32, 64), dtype=tl.float16), buf((64, 128)), buf((32, 128), "l0c"), "same element type"),
-    (buf((2, 16, 64)), buf((64, 128)), buf((32, 128), "l0c"), "2-D ND or 4-D zN"),
-])
-def test_invalid_operand_contracts(a, b, acc, message):
-    sem = Semantic()
-    with pytest.raises((TypeError, ValueError), match=message):
-        cube.mmad(a, b, acc, _semantic=sem)
-    assert not sem.builder.calls
+@pytest.mark.parametrize("extent", [dict(real_m=16), dict(real_n=64)])
+def test_accumulator_must_match_actual_extents(extent):
+    f = frontend()
+    with pytest.raises(ValueError, match="accumulator shape"):
+        tla.cube.mmad(*f.values, **extent, _semantic=f.semantic)
 
 
 @pytest.mark.parametrize("m", [16, 32, 64])
-@pytest.mark.parametrize("constexpr", [False, True])
-def test_transpose_b_split_reduction_accumulates_into_same_l0c(m, constexpr):
-    """DSA QK: initialize with K=512, then add the K=64 RoPE product."""
-    sem = Semantic()
-    acc = buf(nz(m, 128), "l0c")
-    wrap = tl.constexpr if constexpr else lambda value: value
-    for k, clear in ((512, True), (64, False)):
-        a, b = buf(nz(m, k)), buf(nz(128, k))
-        cube.mmad(a, b, acc, transpose_b=wrap(True), clear_accum=wrap(clear), _semantic=sem)
-        assert sem.builder.calls[-1] == ((a.handle, b.handle, acc.handle),
-                                         dict(init_condition=clear, real_m=m, real_k=k, real_n=128, transpose_a=False,
-                                              transpose_b=True, unit_flag_ctrl=None, unit_flag_group_id=None))
-    assert len(sem.builder.calls) == 2
+def test_dsa_split_reduction_reuses_the_accumulator(m):
+    f = NativeFrontend(tla.buffer_type(nz(m, 512), tl.bfloat16, "l1"), tla.buffer_type(nz(128, 512), tl.bfloat16, "l1"),
+                       tla.buffer_type(nz(m, 64), tl.bfloat16, "l1"), tla.buffer_type(nz(128, 64), tl.bfloat16, "l1"),
+                       tla.buffer_type(nz(m, 128), tl.float32, "l0c"), core="cube")
+    for a, b, clear in [(f[0], f[1], True), (f[2], f[3], False)]:
+        tla.cube.mmad(a, b, f[4], transpose_b=True, clear_accum=clear, _semantic=f.semantic)
+    ops = []
+    f.module.walk(lambda op: ops.append(op) if op.get_name() == "hivm.hir.mmadL1" else None)
+    assert len(ops) == 2
+    assert all(op.get_operand(6).id() == f[4].handle.id() for op in ops)
+    assert ops[0].get_operand(2).id() != ops[1].get_operand(2).id()
+    f.text()

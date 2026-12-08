@@ -78,7 +78,7 @@ def test_ir():
 
 @pytest.mark.parametrize("space", [tla.AddressSpace.L0A_SF, tla.AddressSpace.L0B_SF, "l0a_sf", "l0b_sf"])
 def test_scale_mapping_is_explicitly_unsupported(space):
-    with pytest.raises(NotImplementedError, match="scale-factor buffer mapping"):
+    with pytest.raises(ValueError, match="unsupported buffer space"):
         tla.buffer_type((16, 16), tl.float16, space)
 
 
@@ -91,12 +91,16 @@ def test_enum_and_legacy_types_agree():
 
 
 def test_invalid_allocation_arguments():
-    # Errors must precede builder access; these calls need no native builder.
-    semantic = object()
-    with pytest.raises(ValueError, match="kernel arguments"):
-        tla.alloc((16, 16), tl.float32, space=tla.AddressSpace.GM, _semantic=semantic)
-    with pytest.raises(ValueError, match="positive int"):
-        tla.annotate_multi_buffer(object(), 0, _semantic=semantic)
+    from utils.fragment_test_utils import NativeFrontend
+    f = NativeFrontend()
+    for operation, args, kwargs, message in (
+        (tla.alloc, ((16, 16), tl.float32), {"space": tla.AddressSpace.GM}, "kernel arguments"),
+        (tla.annotate_multi_buffer, (object(), 0), {}, "positive int"),
+    ):
+        before = str(f.module)
+        with pytest.raises(ValueError, match=message):
+            operation(*args, _semantic=f.semantic, **kwargs)
+        assert str(f.module) == before
 
 
 def _launch(compile_only=False, seed=7):

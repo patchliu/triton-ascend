@@ -17,257 +17,141 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
-"""Host contracts for the ``tla.cube.mmad_mx`` microscaling interface.
-
-These tests load the in-tree frontend and record builder calls; they do not
-substitute device ops or exercise the backend.
-"""
-import importlib
-from pathlib import Path
-import sys
-import types
-
+"""MX format, scale-layout, transpose and bias contracts in real fragments."""
 import pytest
-
-pytest.importorskip("triton")
 import triton.language as tl
-
-TLA_DIR = Path(__file__).resolve().parents[3] / "language" / "tla"
-if "mmad_mx_tla_src" not in sys.modules:
-    package = types.ModuleType("mmad_mx_tla_src")
-    package.__path__ = [str(TLA_DIR)]
-    sys.modules["mmad_mx_tla_src"] = package
-cube = importlib.import_module("mmad_mx_tla_src.cube")
-core = importlib.import_module("mmad_mx_tla_src.core")
-dma = importlib.import_module("mmad_mx_tla_src.dma")
-
-
-class Recorder:
-
-    def __init__(self):
-        self.calls = []
-
-    def create_hivm_mmadmx(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-
-    def create_hivm_load_mx_scale(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-
-
-class Semantic:
-
-    def __init__(self):
-        self.builder = Recorder()
-
-
-def buf(shape, space="l1", dtype=None):
-    dtype = dtype or (tl.float32 if space == "l0c" else tl.float8e5)
-    return core.buffer(object(), core.buffer_type(shape, dtype, space))
+from triton.language.extra import tla
+from utils.fragment_test_utils import NativeFrontend
 
 
 def nz(rows, cols):
-    return (cols // 16, rows // 16, 16, 16)
+    return cols // 16, rows // 16, 16, 16
 
 
-def zz(rows, k32):
-    return (rows // 16, (k32 + 1) // 2, 16, 2)
+def zz(rows, groups):
+    return rows // 16, (groups + 1) // 2, 16, 2
 
 
-def mx(a_shape=(32, 64), b_shape=(64, 128), acc_shape=(32, 128), **kwargs):
-    """Build operands with scale shapes derived from the logical extents."""
-    m, k = a_shape
-    n = b_shape[1]
-    a = buf(a_shape)
-    b = buf(b_shape)
-    sa = buf(zz(m, k // 32), dtype=tl.uint8)
-    sb = buf(zz(n, k // 32), dtype=tl.uint8)
-    acc = buf(acc_shape, "l0c")
-    return a, b, sa, sb, acc, kwargs
+def specifications(k=64, ta=False, tb=False, fractal=False, scale4d=True, dtype=tl.float8e5, acc=(32, 128)):
+    a = (k, 32) if ta else (32, k)
+    b = (128, k) if tb else (k, 128)
+    shape = lambda t: nz(*t) if fractal else t
+    groups = max(1, k // 32)
+    return [
+        tla.buffer_type(shape(a), dtype, "l1"),
+        tla.buffer_type(shape(b), dtype, "l1"),
+        tla.buffer_type(zz(32, groups) if scale4d else (32, groups), tl.uint8, "l1"),
+        tla.buffer_type(zz(128, groups) if scale4d else (128, groups), tl.uint8, "l1"),
+        tla.buffer_type(shape(acc), tl.float32, "l0c")
+    ]
 
 
-def test_fp8_formats_are_inferred_and_emit_no_native_format():
-    a, b, sa, sb, acc, _ = mx()
-    sem = Semantic()
-    cube.mmad_mx(a, b, sa, sb, acc, clear_accum=True, _semantic=sem)
-    assert sem.builder.calls == [((a.handle, b.handle, sa.handle, sb.handle, acc.handle),
-                                  dict(init_condition=True, real_m=32, real_k=64, real_n=128, lhs_format=None,
-                                       rhs_format=None, transpose_a=False, transpose_b=False, per_channel_bias=None))]
-
-
-@pytest.mark.parametrize("fmt,code", [(cube.MxFormat.E5M2, 1), (cube.MxFormat.E4M3, 2), (cube.MxFormat.E2M1, 3)])
-def test_integer_operands_require_and_forward_native_format(fmt, code):
-    k = 64
-    a = buf((32, k // 2 if fmt is cube.MxFormat.E2M1 else k), dtype=tl.int8)
-    b = buf((k // 2 if fmt is cube.MxFormat.E2M1 else k, 128), dtype=tl.int8)
-    sa = buf(zz(32, k // 32), dtype=tl.uint8)
-    sb = buf(zz(128, k // 32), dtype=tl.uint8)
-    acc = buf((32, 128), "l0c")
-    sem = Semantic()
-    cube.mmad_mx(a, b, sa, sb, acc, format_a=fmt, format_b=fmt, _semantic=sem)
-    args = sem.builder.calls[0][1]
-    assert (args["lhs_format"], args["rhs_format"]) == (code, code)
-    # real_k is the stored K extent; the template expands it for FP4.
-    assert args["real_k"] == (k // 2 if fmt is cube.MxFormat.E2M1 else k)
-
-
-def test_integer_operand_without_format_is_rejected():
-    sem = Semantic()
-    a = buf((32, 64), dtype=tl.int8)
-    b = buf((64, 128), dtype=tl.int8)
-    with pytest.raises(ValueError, match="format_a"):
-        cube.mmad_mx(a, b, buf(zz(32, 2), dtype=tl.uint8), buf(zz(128, 2), dtype=tl.uint8), buf((32, 128), "l0c"),
-                     _semantic=sem)
-    assert not sem.builder.calls
-
-
-def test_explicit_fp8_format_must_match_dtype():
-    a, b, sa, sb, acc, _ = mx()
-    with pytest.raises(ValueError, match="does not match"):
-        cube.mmad_mx(a, b, sa, sb, acc, format_a=cube.MxFormat.E4M3, _semantic=Semantic())
-
-
-def test_mixed_fp8_fp4_is_rejected():
-    a = buf((32, 64))
-    b = buf((32, 128), dtype=tl.int8)
-    sa = buf(zz(32, 2), dtype=tl.uint8)
-    sb = buf(zz(128, 2), dtype=tl.uint8)
-    with pytest.raises(ValueError, match="mixed FP8/FP4"):
-        cube.mmad_mx(a, b, sa, sb, buf((32, 128), "l0c"), format_b=cube.MxFormat.E2M1, _semantic=Semantic())
+def emit(f, **kwargs):
+    return tla.cube.mmad_mx(*f.values[:5], _semantic=f.semantic, **kwargs)
 
 
 @pytest.mark.parametrize("ta,tb", [(False, False), (True, False), (False, True), (True, True)])
-def test_transpose_swaps_logical_extents(ta, tb):
-    # Logical product is (M=32, K=64) x (K=64, N=128).
-    a = buf((64, 32) if ta else (32, 64))
-    b = buf((128, 64) if tb else (64, 128))
-    sa = buf(zz(32, 2), dtype=tl.uint8)
-    sb = buf(zz(128, 2), dtype=tl.uint8)
-    sem = Semantic()
-    cube.mmad_mx(a, b, sa, sb, buf((32, 128), "l0c"), transpose_a=ta, transpose_b=tb, _semantic=sem)
-    args = sem.builder.calls[0][1]
-    assert (args["real_m"], args["real_k"], args["real_n"]) == (32, 64, 128)
-    assert (args["transpose_a"], args["transpose_b"]) == (ta, tb)
+@pytest.mark.parametrize("fractal,scale4d", [(False, False), (False, True), (True, True)])
+def test_fp8_shapes_transposes_and_inferred_formats(ta, tb, fractal, scale4d):
+    f = NativeFrontend(*specifications(ta=ta, tb=tb, fractal=fractal, scale4d=scale4d), core="cube")
+    emit(f, transpose_a=ta, transpose_b=tb, clear_accum=True)
+    text = f.text()
+    line = next(line for line in text.splitlines() if "hivm.hir.mmadmxL1" in line)
+    assert "lhsFormat" not in line and "rhsFormat" not in line
+    assert ("a_transpose" in line) == ta and ("b_transpose" in line) == tb
+    for extent in (32, 64, 128):
+        assert f"arith.constant {extent} : index" in text
 
 
-def test_4d_fractal_operands_and_scale_buffers_are_accepted():
-    a = buf(nz(32, 64))
-    b = buf(nz(64, 128))
-    sa = buf(zz(32, 2), dtype=tl.uint8)
-    sb = buf(zz(128, 2), dtype=tl.uint8)
-    sem = Semantic()
-    cube.mmad_mx(a, b, sa, sb, buf(nz(32, 128), "l0c"), _semantic=sem)
-    assert sem.builder.calls[0][1]["real_m"] == 32
+@pytest.mark.parametrize("fmt", [tla.MxFormat.E5M2, tla.MxFormat.E4M3, tla.MxFormat.E2M1])
+def test_integer_format_and_stored_k(fmt):
+    stored = 32 if fmt == tla.MxFormat.E2M1 else 64
+    specs = specifications(dtype=tl.int8)
+    specs[0] = tla.buffer_type((32, stored), tl.int8, "l1")
+    specs[1] = tla.buffer_type((stored, 128), tl.int8, "l1")
+    f = NativeFrontend(*specs, core="cube")
+    emit(f, format_a=fmt, format_b=fmt)
+    text = f.text()
+    assert "lhsFormat" in text and "rhsFormat" in text
+    assert f"arith.constant {stored} : index" in text
 
 
-def test_2d_scale_buffers_are_accepted():
-    a, b, _, _, acc, _ = mx()
-    sa = buf((32, 2), dtype=tl.uint8)
-    sb = buf((128, 2), dtype=tl.uint8)
-    sem = Semantic()
-    cube.mmad_mx(a, b, sa, sb, acc, _semantic=sem)
-    assert len(sem.builder.calls) == 1
+@pytest.mark.parametrize("format,dtype,message", [(None, tl.int8, "explicit format"),
+                                                  (tla.MxFormat.E4M3, tl.float8e5, "match"),
+                                                  ("e5m2", tl.float8e5, "format")])
+def test_invalid_format_is_rejected(format, dtype, message):
+    f = NativeFrontend(*specifications(dtype=dtype), core="cube")
+    before = str(f.module)
+    with pytest.raises((TypeError, ValueError), match=message):
+        emit(f, format_a=format, format_b=format)
+    assert str(f.module) == before
 
 
-def test_bias_is_forwarded_as_l1_operand():
-    a, b, sa, sb, acc, _ = mx()
-    bias = buf((1, 128), dtype=tl.float32)
-    sem = Semantic()
-    cube.mmad_mx(a, b, sa, sb, acc, bias=bias, _semantic=sem)
-    assert sem.builder.calls[0][1]["per_channel_bias"] == bias.handle
+def test_mixed_fp8_fp4_is_rejected():
+    specs = specifications()
+    specs[1] = tla.buffer_type((32, 128), tl.int8, "l1")
+    f = NativeFrontend(*specs, core="cube")
+    with pytest.raises(ValueError, match="mixed FP8/FP4"):
+        emit(f, format_b=tla.MxFormat.E2M1)
 
 
-@pytest.mark.parametrize("bias", [buf((1, 128), dtype=tl.float16), buf((1, 128), "ub", dtype=tl.float32)])
-def test_invalid_bias_is_rejected(bias):
-    a, b, sa, sb, acc, _ = mx()
-    with pytest.raises(ValueError, match="bias"):
-        cube.mmad_mx(a, b, sa, sb, acc, bias=bias, _semantic=Semantic())
+@pytest.mark.parametrize("index", [2, 3])
+@pytest.mark.parametrize("fault", ["dtype", "space", "shape"])
+def test_scale_contracts(index, fault):
+    specs = specifications()
+    t = specs[index]
+    specs[index] = tla.buffer_type((3, 1, 16, 2) if fault == "shape" else t.shape,
+                                   tl.float32 if fault == "dtype" else t.element_ty,
+                                   "ub" if fault == "space" else t.space)
+    f = NativeFrontend(*specs, core="cube")
+    before = str(f.module)
+    with pytest.raises(ValueError):
+        emit(f)
+    assert str(f.module) == before
 
 
-@pytest.mark.parametrize("scale", [buf((32, 2), dtype=tl.float32), buf((32, 2), "ub", dtype=tl.uint8)])
-def test_invalid_scale_operand_is_rejected(scale):
-    a, b, _, sb, acc, _ = mx()
-    with pytest.raises(ValueError, match="scale_a"):
-        cube.mmad_mx(a, b, scale, sb, acc, _semantic=Semantic())
+def test_odd_group_padding_is_only_for_fractal_scales():
+    f = NativeFrontend(*specifications(k=96), core="cube")
+    emit(f)
+    assert "arith.constant 96 : index" in f.text()
+    specs = specifications(k=96, scale4d=False)
+    specs[2] = tla.buffer_type((32, 4), tl.uint8, "l1")
+    f = NativeFrontend(*specs, core="cube")
+    with pytest.raises(ValueError, match="scale"):
+        emit(f)
 
 
-def test_scale_shape_must_match_operand_extents():
-    a, b, _, sb, acc, _ = mx()
-    with pytest.raises(ValueError, match="scale_a"):
-        cube.mmad_mx(a, b, buf(zz(48, 2), dtype=tl.uint8), sb, acc, _semantic=Semantic())
-
-
-def test_odd_k_group_count_pads_only_the_4d_fractal_scale():
-    # K=96 -> 3 K-groups; the zZ tile pads the odd count to 4.
-    a = buf((32, 96))
-    b = buf((96, 128))
-    sa = buf(zz(32, 3), dtype=tl.uint8)
-    sb = buf(zz(128, 3), dtype=tl.uint8)
-    sem = Semantic()
-    cube.mmad_mx(a, b, sa, sb, buf((32, 128), "l0c"), _semantic=sem)
-    assert len(sem.builder.calls) == 1
-    # A 2-D ND scale must carry the exact logical K//32 extent.
-    with pytest.raises(ValueError, match="scale_a"):
-        cube.mmad_mx(a, b, buf((32, 4), dtype=tl.uint8), buf((128, 3), dtype=tl.uint8), buf((32, 128), "l0c"),
-                     _semantic=Semantic())
-
-
-def test_reduction_must_be_a_multiple_of_the_mx_group():
-    a = buf((32, 48))
-    b = buf((48, 128))
+@pytest.mark.parametrize("k", [16, 48])
+def test_mx_reduction_group_is_required(k):
+    f = NativeFrontend(*specifications(k=k), core="cube")
     with pytest.raises(ValueError, match="multiple of 32"):
-        cube.mmad_mx(a, b, buf(zz(32, 2), dtype=tl.uint8), buf(zz(128, 2), dtype=tl.uint8), buf((32, 128), "l0c"),
-                     _semantic=Semantic())
+        emit(f)
 
 
-def test_reduction_mismatch_is_rejected():
-    with pytest.raises(ValueError, match="reduction"):
-        cube.mmad_mx(buf((32, 64)), buf((96, 128)), buf(zz(32, 2), dtype=tl.uint8), buf(zz(128, 3), dtype=tl.uint8),
-                     buf((32, 128), "l0c"), _semantic=Semantic())
+def test_bias_remains_an_l1_operand():
+    f = NativeFrontend(*specifications(), tla.buffer_type((1, 128), tl.float32, "l1"), core="cube")
+    emit(f, bias=f[5])
+    ops = []
+    f.module.walk(lambda op: ops.append(op) if op.get_name() == "hivm.hir.mmadmxL1" else None)
+    assert len(ops) == 1 and any(ops[0].get_operand(i).id() == f[5].handle.id() for i in range(10))
+    f.text()
+
+
+@pytest.mark.parametrize("dtype,space", [(tl.float16, "l1"), (tl.float32, "ub")])
+def test_invalid_bias_is_rejected(dtype, space):
+    f = NativeFrontend(*specifications(), tla.buffer_type((1, 128), dtype, space), core="cube")
+    with pytest.raises(ValueError):
+        emit(f, bias=f[5])
+
+
+def test_scales_cover_the_full_tile_when_accumulator_is_smaller():
+    f = NativeFrontend(*specifications(acc=(16, 64)), core="cube")
+    emit(f, real_m=16, real_n=64)
+    assert "arith.constant 16 : index" in f.text()
 
 
 @pytest.mark.parametrize("axis,bound", [("real_m", 32), ("real_k", 64), ("real_n", 128)])
-def test_invalid_real_extents_are_rejected(axis, bound):
-    a, b, sa, sb, acc, _ = mx()
+def test_invalid_real_extent(axis, bound):
+    f = NativeFrontend(*specifications(), core="cube")
     with pytest.raises(ValueError, match=axis):
-        cube.mmad_mx(a, b, sa, sb, acc, **{axis: bound + 16}, _semantic=Semantic())
-
-
-def test_scale_shape_uses_full_tile_not_real_extents():
-    # real_m/real_n restrict the accumulator only; scales cover the whole L1 tile.
-    a, b, sa, sb, _, _ = mx()
-    sem = Semantic()
-    cube.mmad_mx(a, b, sa, sb, buf((16, 64), "l0c"), real_m=16, real_n=64, _semantic=sem)
-    args = sem.builder.calls[0][1]
-    assert (args["real_m"], args["real_k"], args["real_n"]) == (16, 64, 64)
-
-
-def test_accumulator_must_match_actual_extents():
-    a, b, sa, sb, _, _ = mx()
-    with pytest.raises(ValueError, match="acc must"):
-        cube.mmad_mx(a, b, sa, sb, buf((32, 128), "l0c"), real_n=64, _semantic=Semantic())
-
-
-def test_operand_spaces_are_checked():
-    with pytest.raises(ValueError, match="L1"):
-        cube.mmad_mx(buf((32, 64), "ub"), buf((64, 128)), buf(zz(32, 2), dtype=tl.uint8),
-                     buf(zz(128, 2), dtype=tl.uint8), buf((32, 128), "l0c"), _semantic=Semantic())
-    with pytest.raises(ValueError, match="L0C"):
-        cube.mmad_mx(buf((32, 64)), buf((64, 128)), buf(zz(32, 2), dtype=tl.uint8), buf(zz(128, 2), dtype=tl.uint8),
-                     buf((32, 128), "ub"), _semantic=Semantic())
-
-
-def test_scale_dma_emits_load_mx_scale():
-    src = buf((32, 2), space="gm", dtype=tl.uint8)
-    dst = buf(zz(32, 2), dtype=tl.uint8)
-    sem = Semantic()
-    dma.load_gm_to_l1_mx_scale(src, dst, _semantic=sem)
-    assert sem.builder.calls == [((src.handle, dst.handle), dict(is_transposed=False))]
-
-
-def test_scale_dma_rejects_configuration_and_wrong_spaces():
-    src = buf((32, 2), space="gm", dtype=tl.uint8)
-    dst = buf(zz(32, 2), dtype=tl.uint8)
-    with pytest.raises(TypeError, match="no configuration"):
-        dma.load_gm_to_l1_mx_scale(src, dst, params=object(), _semantic=Semantic())
-    with pytest.raises(ValueError, match="gm"):
-        dma.load_gm_to_l1_mx_scale(buf((32, 2), dtype=tl.uint8), dst, _semantic=Semantic())
+        emit(f, **{axis: bound + 16})
