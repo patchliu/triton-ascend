@@ -8,15 +8,18 @@ from importlib.machinery import PathFinder
 from importlib.util import find_spec
 from pathlib import Path
 import sys
+import sysconfig
 
 
 @cache
 def package():
     from triton.backends.ascend import compiler
 
-    abi = f"cp{sys.version_info.major}{sys.version_info.minor}{sys.abiflags}"
-    directory = Path(compiler.__file__).parent / "bishengir/lib/python" / abi
-    if (directory / "npuir/__init__.py").is_file():
+    directory = Path(compiler.__file__).parent / "bishengir/lib/python"
+    extension = sysconfig.get_config_var("EXT_SUFFIX")
+    if extension and (directory / "npuir/__init__.py").is_file() and (
+        directory / "npuir/_mlir_libs" / f"_mlir{extension}"
+    ).is_file():
         # Use normal import machinery (including its lock), without changing sys.path.
         class BundledFinder:
 

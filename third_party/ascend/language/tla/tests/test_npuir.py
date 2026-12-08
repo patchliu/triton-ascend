@@ -4,10 +4,13 @@
 import importlib.util
 from pathlib import Path
 import sys
+import sysconfig
 import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+EXT_SUFFIX = sysconfig.get_config_var("EXT_SUFFIX")
 
 spec = importlib.util.spec_from_file_location("tla_resolver", Path(__file__).parents[1] / "_npuir.py")
 resolver = importlib.util.module_from_spec(spec)
@@ -46,11 +49,13 @@ class ResolutionTest(unittest.TestCase):
         package = directory / "npuir"
         package.mkdir(parents=True)
         (package / "__init__.py").write_text(contents)
+        libraries = package / "_mlir_libs"
+        libraries.mkdir()
+        (libraries / f"_mlir{EXT_SUFFIX}").touch()
 
     @property
     def bundled(self):
-        abi = f"cp{sys.version_info.major}{sys.version_info.minor}{sys.abiflags}"
-        return self.backend / "bishengir/lib/python" / abi
+        return self.backend / "bishengir/lib/python"
 
     def test_bundled_wins_over_installed(self):
         self.write_package(self.root / "installed", "source = 'installed'")
@@ -60,7 +65,10 @@ class ResolutionTest(unittest.TestCase):
         self.assertEqual(sys.path, previous)
 
     def test_installed_and_wrong_bundled_abi(self):
-        self.write_package(self.bundled.parent / "cp999", "source = 'wrong'")
+        self.write_package(self.bundled, "source = 'wrong'")
+        libraries = self.bundled / "npuir/_mlir_libs"
+        (libraries / f"_mlir{EXT_SUFFIX}").unlink()
+        (libraries / "_mlir.cpython-999-unknown.so").touch()
         self.write_package(self.root / "installed", "source = 'installed'")
         self.assertEqual(resolver.package().source, "installed")
 
